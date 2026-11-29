@@ -137,11 +137,22 @@ mrm --serve
 # Add series in bulk: one `title<TAB>last chapter read` per line
 mrm --import list.tsv --dry-run   # show matches, write nothing
 mrm --import list.tsv
+
+# One story on two sites: list likely duplicates, then merge one into the other
+mrm --merge
+mrm --merge KEEP_ID FROM_ID
 ```
 
 `--import` searches Asura, then MangaCK, then MangaDex, and adds only exact title
 matches (case and punctuation ignored); anything else is listed for you to add by
 hand. Chapters up to the given number are marked read, and nothing is pushed to ntfy.
+
+`--merge KEEP FROM` turns FROM's site into a second source of KEEP and deletes
+FROM. Chapters are matched by number: a read mark on either copy survives, and
+from then on each chapter number is stored once, from whichever site posts it
+first, so you get one notification per chapter. KEEP's title, cover and status
+stay. Two series from the same site cannot be merged. mrm-phone can do the same
+from a series' menu.
 
 ## Default Keybinds
 

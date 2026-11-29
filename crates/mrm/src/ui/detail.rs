@@ -64,7 +64,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(vec![
             Span::styled("  Source:  ", Style::default().fg(theme.text_secondary())),
-            Span::raw(&manhwa.source),
+            Span::raw(
+                std::iter::once(manhwa.source.as_str())
+                    .chain(manhwa.linked_sources.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            ),
             Span::styled("  |  ", Style::default().fg(theme.text_secondary())),
             Span::styled("Pub: ", Style::default().fg(theme.text_secondary())),
             Span::raw(&manhwa.pub_status),

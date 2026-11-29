@@ -212,6 +212,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/series/{id}", get(series_detail).delete(delete_series))
         .route("/series/{id}/status", post(set_status))
         .route("/series/{id}/refresh", post(refresh))
+        .route("/series/{id}/merge", post(merge))
         .route("/series/{id}/cover", get(cover))
         .route("/chapters/{id}/read", post(set_read))
         .route("/chapters/{id}/read-through", post(set_read_through))
@@ -384,6 +385,9 @@ pub struct Series {
     id: i64,
     title: String,
     source: String,
+    /// Every site the series is polled from: `source` first, then linked
+    /// ones. Older app builds ignore it.
+    sources: Vec<String>,
     status: &'static str,
     pub_status: String,
     unread: u32,
@@ -403,6 +407,9 @@ impl From<&Manhwa> for Series {
             id: m.id,
             title: m.title.clone(),
             source: m.source.clone(),
+            sources: std::iter::once(m.source.clone())
+                .chain(m.linked_sources.iter().cloned())
+                .collect(),
             status: m.status.as_str(),
             pub_status: m.pub_status.clone(),
             unread: m.unread,
@@ -430,6 +437,8 @@ pub struct ChapterOut {
     title: Option<String>,
     released_at: Option<String>,
     read: bool,
+    /// The site this chapter is read from.
+    source: String,
 }
 
 impl From<&Chapter> for ChapterOut {
@@ -440,6 +449,7 @@ impl From<&Chapter> for ChapterOut {
             title: c.title.clone(),
             released_at: c.released_at.clone(),
             read: c.completed,
+            source: c.source.clone(),
         }
     }
 }
@@ -468,6 +478,12 @@ impl From<SearchResult> for SearchHit {
 #[derive(Deserialize)]
 struct StatusBody {
     status: String,
+}
+
+#[derive(Deserialize)]
+struct MergeBody {
+    /// The series merged into the path's one, then deleted.
+    from: i64,
 }
 
 #[derive(Deserialize)]
@@ -578,6 +594,61 @@ async fn refresh(State(st): St, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<Ser
     db::apply_poll_result(&st.pool, id, &series, &old.pub_status).await?;
     db::update_manhwa_metadata(&st.pool, id, &series).await?;
     st.covers.remove(&[id]).await;
+    // Linked sources too, best effort: their failures land on their own ⚠.
+    for t in db::fetch_poll_targets(&st.pool).await? {
+        let (Some(alias_id), true) = (t.alias_id, t.manhwa_id == id) else {
+            continue;
+        };
+        let Some(scraper) = st.registry.get(t.source.as_str()) else {
+            continue;
+        };
+        match scraper.get_series(&t.source_url).await {
+            Ok(s) => {
+                db::apply_alias_poll_result(&st.pool, alias_id, &s).await?;
+            }
+            Err(e) => db::record_alias_failure(&st.pool, alias_id, &format!("{e:#}")).await?,
+        }
+    }
+    Ok(Json(detail(&st, id).await?))
+}
+
+/// Merge another series into this one (`db::merge_series`): its chapters and
+/// read marks join this series and its source becomes a linked source. 404
+/// when either id is unknown, 409 when both share a source.
+async fn merge(
+    State(st): St,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<MergeBody>,
+) -> ApiResult<Json<SeriesDetail>> {
+    fetch_series(&st, id).await?;
+    fetch_series(&st, body.from).await?;
+    let old_chapters = db::fetch_chapters(&st.pool, body.from).await?;
+    db::merge_series(&st.pool, id, body.from)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    st.covers.remove(&[body.from]).await;
+    // Chapters both had are gone; moved ones keep their id and cached pages.
+    let gone: Vec<i64> = {
+        let kept: std::collections::HashSet<i64> = db::fetch_chapters(&st.pool, id)
+            .await?
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        old_chapters
+            .iter()
+            .map(|c| c.id)
+            .filter(|c| !kept.contains(c))
+            .collect()
+    };
+    {
+        let mut lists = st.page_lists.lock().unwrap_or_else(|e| e.into_inner());
+        for c in &gone {
+            lists.remove(c);
+        }
+    }
+    for c in &gone {
+        let _ = tokio::fs::remove_dir_all(st.pages.path(&[*c])).await;
+    }
     Ok(Json(detail(&st, id).await?))
 }
 

@@ -25,78 +25,322 @@ pub async fn open_db(url: &str) -> Result<PgPool> {
 }
 
 // ---------------------------------------------------------------------------
-// Alias queries — cross-source linking for a single canonical series.
-// (Schema is wired up; coordinator/UI integration lands in a follow-up.)
+// Linked sources — one series polled from several sites (`manhwa_alias`).
+// Each chapter number is stored once; the source that published it first
+// keeps it (`chapter.source`, NULL = the series' own source).
 // ---------------------------------------------------------------------------
 
-/// All (source, source_url) pairs for a given canonical manhwa, including the
-/// primary row's own (source, source_url) so callers can iterate uniformly.
-#[allow(dead_code)]
-pub async fn fetch_aliases(pool: &PgPool, manhwa_id: i64) -> Result<Vec<(String, String)>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT source, source_url FROM manhwa WHERE id = $1
-        UNION ALL
-        SELECT source, source_url FROM manhwa_alias WHERE manhwa_id = $1
-        "#,
-    )
-    .bind(manhwa_id)
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            (
-                r.get::<String, _>("source"),
-                r.get::<String, _>("source_url"),
-            )
-        })
-        .collect())
+/// One (series, site) pair the poller fetches: a series' own source, or a
+/// source linked to it. Health fields are this pair's own, not merged.
+#[derive(Debug, Clone)]
+pub struct PollTarget {
+    pub manhwa_id: i64,
+    /// None for the series' own source.
+    pub alias_id: Option<i64>,
+    pub title: String,
+    pub source: String,
+    pub source_url: String,
+    pub pub_status: String,
+    pub last_error: Option<String>,
+    pub failing_since: Option<String>,
+    pub chapter_conflict: Option<String>,
 }
 
-/// Link an additional source to an existing manhwa. Idempotent — re-adding
-/// the same (manhwa_id, source) pair updates the URL via ON CONFLICT.
-#[allow(dead_code)]
-pub async fn add_alias(
-    pool: &PgPool,
-    manhwa_id: i64,
-    source: &str,
-    source_url: &str,
-) -> Result<()> {
-    sqlx::query(
+/// Every series' own source, then its linked ones, newest-updated series
+/// first (the order `fetch_all_manhwa` lists them in).
+pub async fn fetch_poll_targets(pool: &PgPool) -> Result<Vec<PollTarget>> {
+    let rows = sqlx::query(
         r#"
-        INSERT INTO manhwa_alias (manhwa_id, source, source_url)
-        VALUES ($1, $2, $3)
-        ON CONFLICT(manhwa_id, source) DO UPDATE SET
-            source_url = excluded.source_url
+        SELECT * FROM (
+            SELECT m.id AS manhwa_id, NULL::bigint AS alias_id, m.title, m.source,
+                   m.source_url, m.pub_status, m.last_error,
+                   m.failing_since::text AS failing_since, m.chapter_conflict,
+                   m.updated_at
+            FROM manhwa m
+            UNION ALL
+            SELECT a.manhwa_id, a.id, m.title, a.source,
+                   a.source_url, m.pub_status, a.last_error,
+                   a.failing_since::text, a.chapter_conflict,
+                   m.updated_at
+            FROM manhwa_alias a JOIN manhwa m ON m.id = a.manhwa_id
+        ) t
+        ORDER BY updated_at DESC, manhwa_id, alias_id NULLS FIRST
         "#,
     )
-    .bind(manhwa_id)
-    .bind(source)
-    .bind(source_url)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(PollTarget {
+                manhwa_id: r.try_get("manhwa_id")?,
+                alias_id: r.try_get("alias_id")?,
+                title: r.try_get("title")?,
+                source: r.try_get("source")?,
+                source_url: r.try_get("source_url")?,
+                pub_status: r.try_get("pub_status")?,
+                last_error: r.try_get("last_error")?,
+                failing_since: r.try_get("failing_since")?,
+                chapter_conflict: r.try_get("chapter_conflict")?,
+            })
+        })
+        .collect()
+}
+
+/// A linked source's poll result, atomically: its chapters (numbers another
+/// source already holds are left alone), its conflict note, a followed
+/// redirect and its health. pub_status and metadata stay the series' own.
+/// Returns (newly inserted chapters, conflict note).
+pub async fn apply_alias_poll_result(
+    pool: &PgPool,
+    alias_id: i64,
+    series: &crate::scraper::SeriesData,
+) -> Result<(usize, Option<String>)> {
+    let mut tx = pool.begin().await?;
+    let (manhwa_id, source): (i64, String) =
+        sqlx::query_as("SELECT manhwa_id, source FROM manhwa_alias WHERE id = $1")
+            .bind(alias_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let stored = stored_urls_conn(&mut tx, manhwa_id, Some(&source)).await?;
+    let (chapters, note) = crate::scraper::resolve_collisions(series.chapters.clone(), &stored);
+    let inserted =
+        upsert_chapters_conn(&mut tx, manhwa_id, &chapters, false, Some(&source)).await?;
+    sqlx::query(
+        r#"
+        UPDATE manhwa_alias SET
+            chapter_conflict = $2,
+            last_ok_at = now(), last_error = NULL, failing_since = NULL,
+            source_url = CASE
+                WHEN source_url <> $3
+                 AND NOT EXISTS (SELECT 1 FROM manhwa WHERE source_url = $3)
+                 AND NOT EXISTS (SELECT 1 FROM manhwa_alias WHERE source_url = $3)
+                THEN $3 ELSE source_url END
+        WHERE id = $1
+        "#,
+    )
+    .bind(alias_id)
+    .bind(note.as_deref())
+    .bind(&series.source_url)
+    .execute(&mut *tx)
+    .await?;
+    if inserted > 0 {
+        recompute_status_conn(&mut tx, manhwa_id).await?;
+    }
+    tx.commit().await?;
+    Ok((inserted, note))
+}
+
+/// A linked source's poll failed: `record_poll_failure` for an alias row.
+pub async fn record_alias_failure(pool: &PgPool, alias_id: i64, err: &str) -> Result<()> {
+    let err: String = err.chars().take(MAX_POLL_ERROR_CHARS).collect();
+    sqlx::query(
+        "UPDATE manhwa_alias SET last_error = $1, failing_since = COALESCE(failing_since, now()) WHERE id = $2",
+    )
+    .bind(err)
+    .bind(alias_id)
     .execute(pool)
     .await?;
     Ok(())
 }
 
-/// Remove a single alias by id. The canonical manhwa row itself is never
-/// touched — use `delete_manhwa` for that.
-#[allow(dead_code)]
-pub async fn remove_alias(pool: &PgPool, alias_id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM manhwa_alias WHERE id = $1")
-        .bind(alias_id)
-        .execute(pool)
+/// Store a poll result for either kind of target.
+pub async fn apply_target_result(
+    pool: &PgPool,
+    target: &PollTarget,
+    series: &crate::scraper::SeriesData,
+) -> Result<(usize, Option<String>)> {
+    match target.alias_id {
+        None => apply_poll_result_noted(pool, target.manhwa_id, series, &target.pub_status).await,
+        Some(alias_id) => apply_alias_poll_result(pool, alias_id, series).await,
+    }
+}
+
+/// Record a failed poll for either kind of target.
+pub async fn record_target_failure(pool: &PgPool, target: &PollTarget, err: &str) -> Result<()> {
+    match target.alias_id {
+        None => record_poll_failure(pool, target.manhwa_id, err).await,
+        Some(alias_id) => record_alias_failure(pool, alias_id, err).await,
+    }
+}
+
+/// Series whose titles match once case, punctuation and spacing are ignored,
+/// on different sources: merge candidates for `mrm --merge`. Each group is
+/// ordered most-read first (the natural one to keep).
+pub async fn likely_duplicates(pool: &PgPool) -> Result<Vec<Vec<Manhwa>>> {
+    fn key(title: &str) -> String {
+        title
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let mut groups: std::collections::BTreeMap<String, Vec<Manhwa>> = Default::default();
+    for m in fetch_all_manhwa(pool).await? {
+        groups.entry(key(&m.title)).or_default().push(m);
+    }
+    Ok(groups
+        .into_values()
+        .filter(|g| g.len() > 1 && g.iter().any(|m| m.source != g[0].source))
+        .map(|mut g| {
+            g.sort_by_key(|m| (std::cmp::Reverse(m.total - m.unread), m.id));
+            g
+        })
+        .collect())
+}
+
+/// What `merge_series` did.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MergeReport {
+    /// Chapters only the merged series had, now part of the kept one.
+    pub moved: u64,
+    /// Chapters both had: the kept one's row stays, read marks combined.
+    pub matched: u64,
+    /// Sources linked to the kept series by this merge.
+    pub linked: Vec<String>,
+}
+
+/// Merge series `from_id` into `keep_id`, in one transaction: chapters the
+/// kept series lacks move over (still read from their own site, notification
+/// state kept), chapters both have are matched by number and a read mark on
+/// either side survives, and `from`'s source (and any sources linked to it)
+/// becomes a linked source of `keep`. `from` is then deleted. The kept
+/// series' title, cover, status and pub_status stay as they were.
+///
+/// Refused when the two share a source: chapters are matched by number, so
+/// two lists from one site would only collide.
+pub async fn merge_series(pool: &PgPool, keep_id: i64, from_id: i64) -> Result<MergeReport> {
+    if keep_id == from_id {
+        anyhow::bail!("cannot merge a series into itself");
+    }
+    let mut tx = pool.begin().await?;
+
+    // Lock both rows; an id that does not exist is an error, not a no-op.
+    let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, title, source, source_url FROM manhwa WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    )
+    .bind(vec![keep_id, from_id])
+    .fetch_all(&mut *tx)
+    .await?;
+    let find = |id: i64| rows.iter().find(|r| r.0 == id).cloned();
+    let (_, keep_title, keep_source, _) =
+        find(keep_id).ok_or_else(|| anyhow::anyhow!("series {keep_id} not found"))?;
+    let (_, from_title, from_source, _) =
+        find(from_id).ok_or_else(|| anyhow::anyhow!("series {from_id} not found"))?;
+
+    let sources_of = |id: i64| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT source FROM manhwa_alias WHERE manhwa_id = $1 ORDER BY id",
+        )
+        .bind(id)
+    };
+    let mut keep_sources = vec![keep_source];
+    keep_sources.extend(sources_of(keep_id).fetch_all(&mut *tx).await?);
+    let mut from_sources = vec![from_source.clone()];
+    from_sources.extend(sources_of(from_id).fetch_all(&mut *tx).await?);
+    if let Some(shared) = from_sources.iter().find(|s| keep_sources.contains(s)) {
+        anyhow::bail!(
+            "'{from_title}' and '{keep_title}' are both on {shared}; only series from different sources can be merged"
+        );
+    }
+
+    // Read marks of chapters both have: keep whichever side got further.
+    sqlx::query(
+        r#"
+        INSERT INTO progress (chapter_id, started_at, completed_at, scrolled_pct)
+        SELECT k.id, fp.started_at, fp.completed_at, fp.scrolled_pct
+        FROM chapter f
+        JOIN progress fp ON fp.chapter_id = f.id
+        JOIN chapter k ON k.manhwa_id = $1 AND k.number = f.number
+        WHERE f.manhwa_id = $2
+        ON CONFLICT (chapter_id) DO UPDATE SET
+            started_at   = LEAST(progress.started_at, excluded.started_at),
+            completed_at = COALESCE(progress.completed_at, excluded.completed_at),
+            scrolled_pct = GREATEST(progress.scrolled_pct, excluded.scrolled_pct)
+        "#,
+    )
+    .bind(keep_id)
+    .bind(from_id)
+    .execute(&mut *tx)
+    .await?;
+    let matched = sqlx::query(
+        "DELETE FROM chapter f USING chapter k
+         WHERE f.manhwa_id = $2 AND k.manhwa_id = $1 AND k.number = f.number",
+    )
+    .bind(keep_id)
+    .bind(from_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let moved = sqlx::query(
+        "UPDATE chapter SET manhwa_id = $1, source = COALESCE(source, $3) WHERE manhwa_id = $2",
+    )
+    .bind(keep_id)
+    .bind(from_id)
+    .bind(&from_source)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    sqlx::query("UPDATE manhwa_alias SET manhwa_id = $1 WHERE manhwa_id = $2")
+        .bind(keep_id)
+        .bind(from_id)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    // The merged series' own poll health moves with its source.
+    sqlx::query(
+        r#"
+        INSERT INTO manhwa_alias
+            (manhwa_id, source, source_url, last_ok_at, last_error, failing_since, chapter_conflict)
+        SELECT $1, source, source_url, last_ok_at, last_error, failing_since, chapter_conflict
+        FROM manhwa WHERE id = $2
+        "#,
+    )
+    .bind(keep_id)
+    .bind(from_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM manhwa WHERE id = $1")
+        .bind(from_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE manhwa SET updated_at = now() WHERE id = $1")
+        .bind(keep_id)
+        .execute(&mut *tx)
+        .await?;
+    recompute_status_conn(&mut tx, keep_id).await?;
+    tx.commit().await?;
+
+    Ok(MergeReport {
+        moved,
+        matched,
+        linked: from_sources,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Manhwa queries
 // ---------------------------------------------------------------------------
 
+/// Poll health and linked sources of `manhwa m`, for a SELECT grouped by
+/// m.id. A linked source's ⚠ shows when the series' own source has none,
+/// prefixed with that source's name.
+const MANHWA_HEALTH_SQL: &str = r#"
+            COALESCE(m.last_error,
+                (SELECT '[' || a.source || '] ' || a.last_error FROM manhwa_alias a
+                 WHERE a.manhwa_id = m.id AND a.failing_since IS NOT NULL
+                 ORDER BY a.id LIMIT 1)) AS last_error,
+            COALESCE(m.failing_since,
+                (SELECT MIN(a.failing_since) FROM manhwa_alias a
+                 WHERE a.manhwa_id = m.id))::text AS failing_since,
+            COALESCE(m.chapter_conflict,
+                (SELECT '[' || a.source || '] ' || a.chapter_conflict FROM manhwa_alias a
+                 WHERE a.manhwa_id = m.id AND a.chapter_conflict IS NOT NULL
+                 ORDER BY a.id LIMIT 1)) AS chapter_conflict,
+            ARRAY(SELECT a.source FROM manhwa_alias a
+                  WHERE a.manhwa_id = m.id ORDER BY a.id) AS linked_sources,"#;
+
 pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         r#"
         SELECT
             m.id,
@@ -108,20 +352,18 @@ pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
             m.status,
             m.status_override,
             m.description,
-            m.last_error,
-            m.failing_since::text AS failing_since,
-            m.chapter_conflict,
+            {MANHWA_HEALTH_SQL}
             COUNT(c.id)           AS total_chapters,
             COUNT(p.completed_at) AS read_chapters,
-            LEFT(MAX(c.released_at) FILTER (WHERE c.released_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'), 10)
+            LEFT(MAX(c.released_at) FILTER (WHERE c.released_at ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}'), 10)
                                   AS latest_release
         FROM manhwa m
         LEFT JOIN chapter  c ON c.manhwa_id = m.id
         LEFT JOIN progress p ON p.chapter_id = c.id
         GROUP BY m.id
         ORDER BY m.updated_at DESC
-        "#,
-    )
+        "#
+    ))
     .fetch_all(pool)
     .await?;
 
@@ -147,6 +389,7 @@ pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
             last_error: row.try_get("last_error")?,
             failing_since: row.try_get("failing_since")?,
             chapter_conflict: row.try_get("chapter_conflict")?,
+            linked_sources: row.try_get("linked_sources")?,
         });
     }
 
@@ -154,24 +397,23 @@ pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
 }
 
 pub async fn fetch_manhwa(pool: &PgPool, manhwa_id: i64) -> Result<Manhwa> {
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         r#"
         SELECT
             m.id, m.title, m.cover_url, m.source, m.source_url,
             m.pub_status, m.status, m.status_override, m.description,
-            m.last_error, m.failing_since::text AS failing_since,
-            m.chapter_conflict,
+            {MANHWA_HEALTH_SQL}
             COUNT(c.id)           AS total_chapters,
             COUNT(p.completed_at) AS read_chapters,
-            LEFT(MAX(c.released_at) FILTER (WHERE c.released_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'), 10)
+            LEFT(MAX(c.released_at) FILTER (WHERE c.released_at ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}'), 10)
                                   AS latest_release
         FROM manhwa m
         LEFT JOIN chapter  c ON c.manhwa_id = m.id
         LEFT JOIN progress p ON p.chapter_id = c.id
         WHERE m.id = $1
         GROUP BY m.id
-        "#,
-    )
+        "#
+    ))
     .bind(manhwa_id)
     .fetch_one(pool)
     .await?;
@@ -196,6 +438,7 @@ pub async fn fetch_manhwa(pool: &PgPool, manhwa_id: i64) -> Result<Manhwa> {
         last_error: row.try_get("last_error")?,
         failing_since: row.try_get("failing_since")?,
         chapter_conflict: row.try_get("chapter_conflict")?,
+        linked_sources: row.try_get("linked_sources")?,
     })
 }
 
@@ -230,15 +473,25 @@ pub async fn insert_manhwa_with_chapters(
     let mut tx = pool.begin().await?;
 
     // Check for duplicate source_url
-    let exists: bool = sqlx::query("SELECT EXISTS(SELECT 1 FROM manhwa WHERE source_url = $1)")
-        .bind(&series.source_url)
-        .fetch_one(&mut *tx)
-        .await?
-        .try_get::<bool, _>(0)
-        .unwrap_or(false);
+    let holder: Option<String> = sqlx::query_scalar(
+        "SELECT m.title FROM manhwa m WHERE m.source_url = $1
+         UNION ALL
+         SELECT m.title FROM manhwa_alias a JOIN manhwa m ON m.id = a.manhwa_id
+         WHERE a.source_url = $1
+         LIMIT 1",
+    )
+    .bind(&series.source_url)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if exists {
-        return Err(anyhow::anyhow!("Already in library: {}", series.title));
+    if let Some(holder) = holder {
+        if holder == series.title {
+            return Err(anyhow::anyhow!("Already in library: {}", series.title));
+        }
+        return Err(anyhow::anyhow!(
+            "Already in library: {} (a source of {holder})",
+            series.title
+        ));
     }
 
     let row = sqlx::query(
@@ -265,20 +518,24 @@ pub async fn insert_manhwa_with_chapters(
 
     // Upsert all chapters within the same transaction. Chapters of a series
     // added by hand are already known: mark them announced.
-    upsert_chapters_conn(&mut tx, manhwa_id, &chapters, true).await?;
+    upsert_chapters_conn(&mut tx, manhwa_id, &chapters, true, None).await?;
 
     tx.commit().await?;
     Ok(manhwa_id)
 }
 
-/// Id of the library row with this exact source URL, if any.
+/// Id of the library row with this exact source URL, its own or a linked
+/// source's, if any.
 pub async fn manhwa_id_by_source_url(pool: &PgPool, source_url: &str) -> Result<Option<i64>> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM manhwa WHERE source_url = $1")
-            .bind(source_url)
-            .fetch_optional(pool)
-            .await?,
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM manhwa WHERE source_url = $1
+             UNION ALL
+             SELECT manhwa_id FROM manhwa_alias WHERE source_url = $1
+             LIMIT 1",
     )
+    .bind(source_url)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Delete a manhwa and all associated chapters and progress records.
@@ -309,9 +566,11 @@ pub async fn fetch_chapters(pool: &PgPool, manhwa_id: i64) -> Result<Vec<Chapter
         r#"
         SELECT
             c.id, c.manhwa_id, c.number, c.title, c.url, c.released_at,
+            COALESCE(c.source, m.source)           AS source,
             COALESCE(p.scrolled_pct, 0.0)         AS scroll_pct,
             (p.completed_at IS NOT NULL)           AS completed
         FROM chapter c
+        JOIN manhwa m ON m.id = c.manhwa_id
         LEFT JOIN progress p ON p.chapter_id = c.id
         WHERE c.manhwa_id = $1
         ORDER BY c.number ASC
@@ -334,6 +593,7 @@ pub async fn fetch_chapters(pool: &PgPool, manhwa_id: i64) -> Result<Vec<Chapter
                 title: row.try_get("title").unwrap_or(None),
                 url: row.try_get("url")?,
                 released_at: row.try_get("released_at").unwrap_or(None),
+                source: row.try_get("source")?,
                 scroll_pct: row.try_get("scroll_pct").unwrap_or(0.0),
                 completed: row.try_get::<bool, _>("completed").unwrap_or(false),
             })
@@ -363,10 +623,11 @@ pub async fn chapter_position(pool: &PgPool, chapter_id: i64) -> Result<Option<(
     )
 }
 
-/// (series source, chapter URL) for a chapter id: what the image fetch needs.
+/// (chapter's source, chapter URL) for a chapter id: what the image fetch needs.
 pub async fn chapter_source(pool: &PgPool, chapter_id: i64) -> Result<Option<(String, String)>> {
     let row = sqlx::query(
-        "SELECT m.source, c.url FROM chapter c JOIN manhwa m ON m.id = c.manhwa_id WHERE c.id = $1",
+        "SELECT COALESCE(c.source, m.source) AS source, c.url
+         FROM chapter c JOIN manhwa m ON m.id = c.manhwa_id WHERE c.id = $1",
     )
     .bind(chapter_id)
     .fetch_optional(pool)
@@ -380,14 +641,19 @@ pub async fn chapter_source(pool: &PgPool, chapter_id: i64) -> Result<Option<(St
 // ---------------------------------------------------------------------------
 
 /// number bits -> stored URL, for resolve_collisions.
+/// Only the rows `owner` wrote count (None = the series' own source).
 async fn stored_urls_conn(
     conn: &mut PgConnection,
     manhwa_id: i64,
+    owner: Option<&str>,
 ) -> Result<std::collections::HashMap<u64, String>> {
-    let rows = sqlx::query("SELECT number, url FROM chapter WHERE manhwa_id = $1")
-        .bind(manhwa_id)
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT number, url FROM chapter WHERE manhwa_id = $1 AND source IS NOT DISTINCT FROM $2",
+    )
+    .bind(manhwa_id)
+    .bind(owner)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut map = std::collections::HashMap::with_capacity(rows.len());
     for r in rows {
         let n: f64 = r.try_get("number")?;
@@ -414,11 +680,16 @@ async fn set_conflict_conn(
 /// path of an upsert). Rows whose title, url and released_at are unchanged are
 /// not rewritten. New rows start with notified_at NULL, or now() when
 /// `announced`; updates never touch notified_at.
+///
+/// `owner` is the source the chapters came from (None = the series' own).
+/// A number already stored from another source is left alone: whichever
+/// source published a chapter first keeps it, with its read mark.
 async fn upsert_chapters_conn(
     conn: &mut PgConnection,
     manhwa_id: i64,
     chapters: &[crate::scraper::ChapterData],
     announced: bool,
+    owner: Option<&str>,
 ) -> Result<usize> {
     let chapters = last_per_number(chapters);
     if chapters.is_empty() {
@@ -430,16 +701,17 @@ async fn upsert_chapters_conn(
     let released: Vec<Option<String>> = chapters.iter().map(|c| c.released_at.clone()).collect();
     let new: Vec<bool> = sqlx::query_scalar(
         r#"
-        INSERT INTO chapter (manhwa_id, number, title, url, released_at, notified_at)
+        INSERT INTO chapter (manhwa_id, number, title, url, released_at, notified_at, source)
         SELECT $1, u.number, u.title, u.url, u.released_at,
-               CASE WHEN $6 THEN now() END
+               CASE WHEN $6 THEN now() END, $7
         FROM UNNEST($2::float8[], $3::text[], $4::text[], $5::text[])
              AS u(number, title, url, released_at)
         ON CONFLICT (manhwa_id, number) DO UPDATE SET
             title       = excluded.title,
             url         = excluded.url,
             released_at = excluded.released_at
-        WHERE (chapter.title, chapter.url, chapter.released_at)
+        WHERE chapter.source IS NOT DISTINCT FROM excluded.source
+          AND (chapter.title, chapter.url, chapter.released_at)
               IS DISTINCT FROM (excluded.title, excluded.url, excluded.released_at)
         RETURNING (xmax = 0)
         "#,
@@ -450,6 +722,7 @@ async fn upsert_chapters_conn(
     .bind(&urls)
     .bind(&released)
     .bind(announced)
+    .bind(owner)
     .fetch_all(&mut *conn)
     .await?;
     Ok(new.into_iter().filter(|&n| n).count())
@@ -493,9 +766,9 @@ pub async fn apply_poll_result_noted(
     old_pub_status: &str,
 ) -> Result<(usize, Option<String>)> {
     let mut tx = pool.begin().await?;
-    let stored = stored_urls_conn(&mut tx, manhwa_id).await?;
+    let stored = stored_urls_conn(&mut tx, manhwa_id, None).await?;
     let (chapters, note) = crate::scraper::resolve_collisions(series.chapters.clone(), &stored);
-    let inserted = upsert_chapters_conn(&mut tx, manhwa_id, &chapters, false).await?;
+    let inserted = upsert_chapters_conn(&mut tx, manhwa_id, &chapters, false, None).await?;
     set_conflict_conn(&mut tx, manhwa_id, note.as_deref()).await?;
     // Follow a source-side move (Asura reports its post-redirect URL), so the
     // stored URL doesn't depend on the redirect chain staying alive. Skipped
@@ -505,6 +778,7 @@ pub async fn apply_poll_result_noted(
         UPDATE manhwa SET source_url = $1
         WHERE id = $2 AND source_url <> $1
           AND NOT EXISTS (SELECT 1 FROM manhwa WHERE source_url = $1)
+          AND NOT EXISTS (SELECT 1 FROM manhwa_alias WHERE source_url = $1)
         "#,
     )
     .bind(&series.source_url)
@@ -864,7 +1138,10 @@ pub async fn upsert_discovery(
 
     // Skip if already in library
     let in_lib: bool = sqlx::query_scalar(&format!(
-        "SELECT EXISTS(SELECT 1 FROM manhwa WHERE source_url = $1 \
+        "SELECT EXISTS(SELECT 1 FROM \
+           (SELECT source, source_url FROM manhwa \
+            UNION ALL SELECT source, source_url FROM manhwa_alias) lib \
+           WHERE source_url = $1 \
            OR ($2::text IS NOT NULL AND source = 'asura' AND {ASURA_SLUG_SQL} = $2))"
     ))
     .bind(source_url)
@@ -1788,5 +2065,206 @@ pub(crate) mod tests {
         record_poll_failure(&pool, id, &long).await.unwrap();
         let e = fetch_manhwa(&pool, id).await.unwrap().last_error.unwrap();
         assert_eq!(e.chars().count(), 300);
+    }
+
+    // -- linked sources ----------------------------------------------------
+
+    const MC: &str = "https://mangack/s";
+    const AS: &str = "https://asura/s";
+
+    /// A mangack series with chapters 1..=n_mc and an asura one with
+    /// 1..=n_as, both in the library, as the user had them before merging.
+    async fn twins(pool: &PgPool, n_mc: usize, n_as: usize) -> (i64, i64) {
+        let mc = insert_manhwa_with_chapters(pool, &series(n_mc, MC), "mangack")
+            .await
+            .unwrap();
+        let asura = insert_manhwa_with_chapters(pool, &series(n_as, AS), "asura")
+            .await
+            .unwrap();
+        (mc, asura)
+    }
+
+    async fn alias_target(pool: &PgPool, manhwa_id: i64) -> PollTarget {
+        fetch_poll_targets(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.manhwa_id == manhwa_id && t.alias_id.is_some())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_moves_new_chapters_matches_shared_ones_and_links_the_source() {
+        let pool = pool_or_skip!();
+        let (mc, asura) = twins(&pool, 3, 5).await;
+        mark_read_through(&pool, asura, 4.0).await.unwrap();
+        mark_read_through(&pool, mc, 1.0).await.unwrap();
+
+        let r = merge_series(&pool, mc, asura).await.unwrap();
+        assert_eq!(
+            r,
+            MergeReport {
+                moved: 2,
+                matched: 3,
+                linked: vec!["asura".into()]
+            }
+        );
+        assert!(
+            fetch_manhwa(&pool, asura).await.is_err(),
+            "merged row is gone"
+        );
+
+        let m = fetch_manhwa(&pool, mc).await.unwrap();
+        assert_eq!(m.linked_sources, vec!["asura".to_string()]);
+        assert_eq!((m.total, m.unread), (5, 1), "reads from both sides survive");
+        let chs = fetch_chapters(&pool, mc).await.unwrap();
+        let srcs: Vec<(f64, &str, bool)> = chs
+            .iter()
+            .map(|c| (c.number, c.source.as_str(), c.completed))
+            .collect();
+        assert_eq!(
+            srcs,
+            vec![
+                (1.0, "mangack", true),
+                (2.0, "mangack", true),
+                (3.0, "mangack", true),
+                (4.0, "asura", true),
+                (5.0, "asura", false),
+            ]
+        );
+        let c5 = chs.last().unwrap().id;
+        assert_eq!(
+            chapter_source(&pool, c5).await.unwrap(),
+            Some(("asura".into(), format!("{AS}/ch/5")))
+        );
+        assert_eq!(manhwa_id_by_source_url(&pool, AS).await.unwrap(), Some(mc));
+    }
+
+    #[tokio::test]
+    async fn merge_refuses_a_shared_source_and_self() {
+        let pool = pool_or_skip!();
+        let a = insert_manhwa_with_chapters(&pool, &series(1, "https://x/a"), "asura")
+            .await
+            .unwrap();
+        let b = insert_manhwa_with_chapters(&pool, &series(1, "https://x/b"), "asura")
+            .await
+            .unwrap();
+        assert!(merge_series(&pool, a, b).await.is_err());
+        assert!(merge_series(&pool, a, a).await.is_err());
+        assert!(merge_series(&pool, a, 999_999).await.is_err());
+        assert_eq!(
+            fetch_all_manhwa(&pool).await.unwrap().len(),
+            2,
+            "nothing changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_source_to_publish_a_number_keeps_it() {
+        let pool = pool_or_skip!();
+        let (mc, asura) = twins(&pool, 3, 3).await;
+        merge_series(&pool, mc, asura).await.unwrap();
+        claim_unnotified(&pool).await.unwrap();
+        let t = alias_target(&pool, mc).await;
+
+        // Asura posts 4 first: it is stored from asura and announced once.
+        let mut s = series(4, AS);
+        assert_eq!(apply_target_result(&pool, &t, &s).await.unwrap().0, 1);
+        // MangaCK catches up with 4 and adds 5: only 5 is new, 4 stays asura's.
+        let own = fetch_poll_targets(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.manhwa_id == mc && t.alias_id.is_none())
+            .unwrap();
+        assert_eq!(
+            apply_target_result(&pool, &own, &series(5, MC))
+                .await
+                .unwrap()
+                .0,
+            1
+        );
+        let claimed = claim_unnotified(&pool).await.unwrap();
+        assert_eq!(claimed.len(), 1, "one push for the series");
+        let chs = fetch_chapters(&pool, mc).await.unwrap();
+        let by_no = |n: f64| chs.iter().find(|c| c.number == n).unwrap();
+        assert_eq!(
+            (by_no(4.0).source.as_str(), by_no(4.0).url.clone()),
+            ("asura", format!("{AS}/ch/4"))
+        );
+        assert_eq!(by_no(5.0).source, "mangack");
+
+        // An asura edit of its own chapter 4 still applies; its copy of 5 doesn't.
+        s.chapters[3].title = Some("Retitled".into());
+        s.chapters.push(ch(5.0, AS));
+        assert_eq!(apply_target_result(&pool, &t, &s).await.unwrap().0, 0);
+        let chs = fetch_chapters(&pool, mc).await.unwrap();
+        let by_no = |n: f64| chs.iter().find(|c| c.number == n).unwrap();
+        assert_eq!(by_no(4.0).title.as_deref(), Some("Retitled"));
+        assert_eq!(by_no(5.0).url, format!("{MC}/ch/5"));
+    }
+
+    #[tokio::test]
+    async fn linked_source_health_is_its_own_and_shows_on_the_series() {
+        let pool = pool_or_skip!();
+        let (mc, asura) = twins(&pool, 1, 1).await;
+        merge_series(&pool, mc, asura).await.unwrap();
+        let t = alias_target(&pool, mc).await;
+
+        record_target_failure(&pool, &t, "HTTP 503").await.unwrap();
+        let m = fetch_manhwa(&pool, mc).await.unwrap();
+        assert_eq!(m.last_error.as_deref(), Some("[asura] HTTP 503"));
+        assert!(m.failing_since.is_some());
+        // The series' own poll succeeding doesn't clear the linked source's ⚠.
+        apply_poll_result(&pool, mc, &series(1, MC), "ongoing")
+            .await
+            .unwrap();
+        assert!(fetch_manhwa(&pool, mc)
+            .await
+            .unwrap()
+            .failing_since
+            .is_some());
+        // Its own success does.
+        apply_target_result(&pool, &t, &series(1, AS))
+            .await
+            .unwrap();
+        let m = fetch_manhwa(&pool, mc).await.unwrap();
+        assert_eq!((m.last_error, m.failing_since), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_linked_source_url_counts_as_in_library() {
+        let pool = pool_or_skip!();
+        let (mc, asura) = twins(&pool, 1, 1).await;
+        merge_series(&pool, mc, asura).await.unwrap();
+        let e = insert_manhwa_with_chapters(&pool, &series(1, AS), "asura")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().starts_with("Already in library"), "{e}");
+        assert!(!upsert_discovery(&pool, "asura", AS, "S", None, None, None)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn likely_duplicates_groups_titles_across_sources() {
+        let pool = pool_or_skip!();
+        let mut a = series(2, "https://x/1");
+        a.title = "Return of the Mount Hua Sect".into();
+        let mut b = series(1, "https://y/1");
+        b.title = "Return Of The Mount-Hua Sect".into();
+        let a = insert_manhwa_with_chapters(&pool, &a, "mangack")
+            .await
+            .unwrap();
+        let b = insert_manhwa_with_chapters(&pool, &b, "asura")
+            .await
+            .unwrap();
+        insert_manhwa_with_chapters(&pool, &series(1, "https://z/1"), "asura")
+            .await
+            .unwrap();
+        mark_read_through(&pool, b, 1.0).await.unwrap();
+        let g = likely_duplicates(&pool).await.unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].iter().map(|m| m.id).collect::<Vec<_>>(), vec![b, a]);
     }
 }
