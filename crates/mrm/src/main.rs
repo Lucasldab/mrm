@@ -73,7 +73,14 @@ enum Mode {
     Daemon,
     Serve,
     Once,
-    Import { path: String, dry_run: bool },
+    Import {
+        path: String,
+        dry_run: bool,
+    },
+    /// `--merge`: list likely duplicates. `--merge KEEP FROM`: merge them.
+    Merge {
+        ids: Option<(i64, i64)>,
+    },
 }
 
 fn parse_args() -> Mode {
@@ -95,6 +102,24 @@ fn parse_args() -> Mode {
                     dry_run,
                 };
             }
+            "--merge" => {
+                let rest: Vec<&String> = args[2..].iter().collect();
+                let ids = match rest.as_slice() {
+                    [] => None,
+                    [keep, from] => match (keep.parse(), from.parse()) {
+                        (Ok(k), Ok(f)) => Some((k, f)),
+                        _ => {
+                            eprintln!("mrm: --merge takes two series ids");
+                            std::process::exit(2);
+                        }
+                    },
+                    _ => {
+                        eprintln!("mrm: usage: mrm --merge [KEEP_ID FROM_ID]");
+                        std::process::exit(2);
+                    }
+                };
+                return Mode::Merge { ids };
+            }
             "--help" | "-h" => {
                 eprintln!("Usage: mrm [OPTIONS]");
                 eprintln!();
@@ -107,6 +132,11 @@ fn parse_args() -> Mode {
                 eprintln!("  --once        Poll once and exit");
                 eprintln!("  --import FILE [--dry-run]");
                 eprintln!("                Add series by title, one per line: `title<TAB>read through chapter`");
+                eprintln!("  --merge [KEEP_ID FROM_ID]");
+                eprintln!(
+                    "                Merge FROM into KEEP: one series polled from both sources."
+                );
+                eprintln!("                Without ids, list series that look like the same story");
                 eprintln!("  --help, -h    Show this help");
                 std::process::exit(0);
             }
@@ -147,8 +177,45 @@ async fn main() -> Result<()> {
             let registry = scraper::build_registry(&config);
             import::run(&pool, &registry, &path, dry_run).await
         }
+        Mode::Merge { ids } => run_merge(&pool, ids).await,
         Mode::Tui => run_tui(pool, config).await,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Merge mode: link a series' second source
+// ---------------------------------------------------------------------------
+
+async fn run_merge(pool: &sqlx::PgPool, ids: Option<(i64, i64)>) -> Result<()> {
+    let Some((keep, from)) = ids else {
+        let groups = db::likely_duplicates(pool).await?;
+        if groups.is_empty() {
+            println!("No series share a title across sources.");
+        }
+        for group in groups {
+            for (i, m) in group.iter().enumerate() {
+                let tag = if i == 0 { "keep?" } else { "     " };
+                println!(
+                    "{tag} {:>5}  {:<9} {:>4} ch, {:>4} read  {}",
+                    m.id,
+                    m.source,
+                    m.total,
+                    m.total - m.unread,
+                    m.title
+                );
+            }
+            println!("      → mrm --merge {} {}\n", group[0].id, group[1].id);
+        }
+        return Ok(());
+    };
+    let report = db::merge_series(pool, keep, from).await?;
+    println!(
+        "Merged: {} chapter(s) moved, {} matched by number; now also polling {}.",
+        report.moved,
+        report.matched,
+        report.linked.join(", ")
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -224,11 +291,15 @@ async fn run_once(pool: sqlx::PgPool, config: config::Config) -> Result<()> {
     warn_unknown_sources(&config);
     let registry = scraper::build_registry(&config);
 
-    let manhwa_list = db::fetch_all_manhwa(&pool).await?;
-    eprintln!("mrm: checking {} manhwa", manhwa_list.len());
+    let manhwa_list = db::fetch_poll_targets(&pool).await?;
+    eprintln!("mrm: checking {} series sources", manhwa_list.len());
 
     let mut streaks = scraper::coordinator::SourceStreaks::default();
     for manhwa in &manhwa_list {
+        let label = match manhwa.alias_id {
+            None => manhwa.title.clone(),
+            Some(_) => format!("{} [{}]", manhwa.title, manhwa.source),
+        };
         let scraper = match registry.get(manhwa.source.as_str()) {
             Some(s) => s,
             None => continue,
@@ -244,10 +315,10 @@ async fn run_once(pool: sqlx::PgPool, config: config::Config) -> Result<()> {
         let series = match scraper.get_series(&manhwa.source_url).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("  ✗ {}: {e:#}", manhwa.title);
+                eprintln!("  ✗ {label}: {e:#}");
                 streaks.failed(&manhwa.source);
                 if let Err(db_err) =
-                    db::record_poll_failure(&pool, manhwa.id, &format!("{e:#}")).await
+                    db::record_target_failure(&pool, manhwa, &format!("{e:#}")).await
                 {
                     eprintln!("    (could not record the failure: {db_err})");
                 }
@@ -256,19 +327,18 @@ async fn run_once(pool: sqlx::PgPool, config: config::Config) -> Result<()> {
         };
         streaks.succeeded(&manhwa.source);
 
-        let new_count =
-            match db::apply_poll_result(&pool, manhwa.id, &series, &manhwa.pub_status).await {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("  ✗ {}: {e}", manhwa.title);
-                    continue;
-                }
-            };
+        let new_count = match db::apply_target_result(&pool, manhwa, &series).await {
+            Ok((n, _)) => n,
+            Err(e) => {
+                eprintln!("  ✗ {label}: {e}");
+                continue;
+            }
+        };
 
         if new_count > 0 {
-            eprintln!("  + {} — {} new chapter(s)", manhwa.title, new_count);
+            eprintln!("  + {label} — {new_count} new chapter(s)");
         } else {
-            eprintln!("  ✓ {} — up to date", manhwa.title);
+            eprintln!("  ✓ {label} — up to date");
         }
     }
 

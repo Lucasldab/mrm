@@ -218,13 +218,14 @@ fn keys(v: &Value) -> Vec<String> {
     k
 }
 
-const SERIES_KEYS: [&str; 11] = [
+const SERIES_KEYS: [&str; 12] = [
     "cover",
     "failing",
     "id",
     "latest_release",
     "note",
     "pub_status",
+    "sources",
     "source",
     "status",
     "title",
@@ -368,7 +369,7 @@ async fn library_shape_and_order() {
     assert_eq!(
         list[0],
         json!({
-            "id": b, "title": "Series https://x/b", "source": "mangadex", "status": "paused",
+            "id": b, "title": "Series https://x/b", "source": "mangadex", "sources": ["mangadex"], "status": "paused",
             "pub_status": "ongoing", "unread": 2, "total": 2, "latest_release": "2026-11-05",
             "cover": format!("/api/series/{b}/cover"), "failing": false, "note": null,
         })
@@ -396,7 +397,14 @@ async fn series_detail_lists_chapters_ascending() {
     );
     assert_eq!(
         keys(&chs[0]),
-        sorted(vec!["id", "number", "title", "released_at", "read"])
+        sorted(vec![
+            "id",
+            "number",
+            "title",
+            "released_at",
+            "read",
+            "source"
+        ])
     );
     assert_eq!(
         (&chs[0]["read"], &chs[0]["title"], &chs[0]["released_at"]),
@@ -831,5 +839,51 @@ async fn ids_are_integers_only() {
     assert!(
         std::fs::read_dir(h.cache.path()).unwrap().next().is_none(),
         "nothing written"
+    );
+}
+
+#[tokio::test]
+async fn merge_links_the_other_series_as_a_source() {
+    let Some(h) = with_db(&[]).await else { return };
+    let keep = h.add(2, "https://x/keep").await;
+    let same_site = h.add(1, "https://x/same").await;
+    let other = db::insert_manhwa_with_chapters(&h.pool, &series(3, "https://y/other"), "asura")
+        .await
+        .unwrap();
+
+    let r = h
+        .post(
+            &format!("/api/series/{keep}/merge"),
+            json!({ "from": same_site }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let r = h
+        .post(
+            &format!("/api/series/{keep}/merge"),
+            json!({ "from": 999_999 }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let r = h
+        .post(
+            &format!("/api/series/{keep}/merge"),
+            json!({ "from": other }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["sources"], json!(["mangadex", "asura"]));
+    let srcs: Vec<&str> = v["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["source"].as_str().unwrap())
+        .collect();
+    assert_eq!(srcs, vec!["mangadex", "mangadex", "asura"]);
+    assert_eq!(
+        h.get(&format!("/api/series/{other}")).await.status,
+        StatusCode::NOT_FOUND
     );
 }

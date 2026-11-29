@@ -1224,11 +1224,7 @@ impl App {
         };
 
         if let Some(ch) = &self.current_chapter {
-            let source = self
-                .current_manhwa
-                .as_ref()
-                .map(|m| m.source.clone())
-                .unwrap_or_default();
+            let source = ch.source.clone();
             let registry = self.registry.clone();
             let url = ch.url.clone();
             let (tx, rx) = mpsc::channel::<ImageMessage>(32);

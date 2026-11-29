@@ -144,6 +144,9 @@ pub struct Manhwa {
     /// Set while the latest poll saw two chapters with one number (M10 guard
     /// rails); shown as ⚠. None otherwise.
     pub chapter_conflict: Option<String>,
+    /// Sources linked to this series besides its own (`manhwa_alias`), in
+    /// the order they were linked.
+    pub linked_sources: Vec<String>,
 }
 
 impl Manhwa {
@@ -170,6 +173,9 @@ pub struct Chapter {
     pub title: Option<String>,
     pub url: String,
     pub released_at: Option<String>,
+    /// The site this chapter is read from: the series' own source, or a
+    /// linked one that published this number first.
+    pub source: String,
     pub completed: bool, // true if scrolled to bottom
     pub scroll_pct: f64, // 0.0–1.0
 }

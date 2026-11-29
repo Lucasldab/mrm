@@ -151,8 +151,8 @@ async fn poll_all(
 
     log!("mrm: poll started");
 
-    let manhwa_list = db::fetch_all_manhwa(pool).await?;
-    log!("mrm: checking {} manhwa", manhwa_list.len());
+    let manhwa_list = db::fetch_poll_targets(pool).await?;
+    log!("mrm: checking {} series sources", manhwa_list.len());
 
     // Sources are polled concurrently, each one's series in list order, so a
     // site sees no more traffic than before while a slow or blocked source no
@@ -252,8 +252,8 @@ async fn poll_all(
     Ok(())
 }
 
-/// A series waiting in its source's queue, with its position in the poll.
-type Queued<'a> = (usize, &'a crate::types::Manhwa);
+/// A series source waiting in its site's queue, with its position in the poll.
+type Queued<'a> = (usize, &'a db::PollTarget);
 
 /// What one source's share of a poll changed.
 #[derive(Default)]
@@ -305,7 +305,7 @@ async fn poll_source(
                 log!("mrm: failed to fetch '{}': {e:#}", manhwa.title);
                 streaks.failed(&manhwa.source);
                 let msg = format!("{e:#}");
-                match db::record_poll_failure(pool, manhwa.id, &msg).await {
+                match db::record_target_failure(pool, manhwa, &msg).await {
                     // Reload the TUI only when the ⚠ appears or its text
                     // changes, not on every poll of a series that stays down.
                     Ok(()) => {
@@ -322,23 +322,31 @@ async fn poll_source(
         };
         streaks.succeeded(&manhwa.source);
 
-        let new_count =
-            match db::apply_poll_result_noted(pool, manhwa.id, &series, &manhwa.pub_status).await {
-                Ok((n, note)) => {
-                    if let Some(note) = &note {
-                        log!("mrm: '{}' chapter conflict: {note}", manhwa.title);
-                    }
-                    out.health_changed |= note != manhwa.chapter_conflict;
-                    n
+        let new_count = match db::apply_target_result(pool, manhwa, &series).await {
+            Ok((n, note)) => {
+                if let Some(note) = &note {
+                    log!(
+                        "mrm: '{}' [{}] chapter conflict: {note}",
+                        manhwa.title,
+                        manhwa.source
+                    );
                 }
-                Err(e) => {
-                    log!("mrm: poll write error for '{}': {e}", manhwa.title);
-                    continue;
-                }
-            };
+                out.health_changed |= note != manhwa.chapter_conflict;
+                n
+            }
+            Err(e) => {
+                log!("mrm: poll write error for '{}': {e}", manhwa.title);
+                continue;
+            }
+        };
         out.health_changed |= manhwa.failing_since.is_some();
         if new_count > 0 {
-            log!("mrm: '{}' +{} new chapter(s)", manhwa.title, new_count);
+            log!(
+                "mrm: '{}' +{} new chapter(s) from {}",
+                manhwa.title,
+                new_count,
+                manhwa.source
+            );
             out.updated.push((i, manhwa.title.clone()));
         }
     }
