@@ -226,10 +226,10 @@ fn draw_reader(f: &mut Frame, app: &App) {
     let theme = &app.theme;
     let keys = &app.keys;
 
-    let chapter = match &app.current_chapter {
-        Some(ch) => ch,
-        None => return,
+    let Some(reader) = &app.reader else {
+        return;
     };
+    let chapter = reader.chapter();
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -247,7 +247,7 @@ fn draw_reader(f: &mut Frame, app: &App) {
             .map(|m| m.title.as_str())
             .unwrap_or(""),
         chapter.display_title(),
-        if app.images_loading { "  ⏳" } else { "" },
+        if reader.loading() { "  ⏳" } else { "" },
         keys.prev_chapter,
         keys.next_chapter,
     );
@@ -257,13 +257,10 @@ fn draw_reader(f: &mut Frame, app: &App) {
     );
 
     f.render_widget(Clear, rows[1]);
-    let n = app.image_paths.len();
-    let viewer_name = match app.viewer_kind {
-        crate::config::ViewerKind::Imv => "imv",
-        crate::config::ViewerKind::Rv => "rv",
-    };
-    let (msg, color) = if app.viewer_process.is_some() {
-        let extra = if app.images_loading {
+    let n = reader.pages_ready();
+    let viewer_name = reader.viewer_name();
+    let (msg, color) = if reader.viewer_open() {
+        let extra = if reader.loading() {
             format!(" ({n} loaded, more coming...)")
         } else {
             format!(" ({n} pages)")
@@ -272,12 +269,12 @@ fn draw_reader(f: &mut Frame, app: &App) {
             format!("\n  {viewer_name} open{extra}.\n\n  arrows/scroll  navigate\n  +/-  zoom\n  f  fullscreen\n  q  quit {viewer_name}"),
             theme.success(),
         )
-    } else if app.images_loading {
+    } else if reader.loading() {
         (
             format!("\n  Downloading pages... ({n} ready)"),
             theme.warning(),
         )
-    } else if app.image_paths.is_empty() {
+    } else if n == 0 {
         ("\n  No images found.".into(), theme.error())
     } else {
         (format!("\n  Opening {viewer_name}..."), theme.warning())

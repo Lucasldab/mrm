@@ -7,8 +7,10 @@ mod notifier;
 #[cfg(feature = "ntfy")]
 mod ntfy;
 mod poll;
+mod reader;
 mod scraper;
 mod serve;
+mod state_log;
 mod types;
 mod ui;
 
@@ -417,7 +419,7 @@ impl Drop for TerminalGuard {
 /// A panic on any other thread (a spawned task, `spawn_blocking`) is caught by
 /// tokio and the UI keeps running, so it is appended to `panic.log` instead.
 fn install_panic_hook() {
-    install_panic_hook_with(restore_terminal, app::append_panic_log);
+    install_panic_hook_with(restore_terminal, state_log::append_panic_log);
 }
 
 fn install_panic_hook_with(restore: fn(), log: fn(&str)) {

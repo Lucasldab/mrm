@@ -7,7 +7,6 @@ use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 use sqlx::postgres::PgPool;
 use std::sync::Arc;
-use tempfile::TempDir;
 
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
@@ -15,6 +14,7 @@ use tokio::task::JoinHandle;
 use crate::cover_cache::CoverCache;
 use crate::db;
 use crate::poll::{RefreshError, Refreshed};
+use crate::reader::{ReaderEvent, ReaderExit, ReaderSession, ViewerSettings};
 use crate::scraper::{search_registry, source_unavailable, Registry, SearchResult, SeriesData};
 use crate::types::{AppEvent, Chapter, Discovery, Manhwa, Screen, SortMode, Status};
 
@@ -27,96 +27,6 @@ pub fn search_result_id(source_url: &str) -> i64 {
     source_url.hash(&mut h);
     h.finish() as i64
 }
-
-// ---------------------------------------------------------------------------
-// ManagedChild — kills child viewer on drop (prevents orphan processes)
-// ---------------------------------------------------------------------------
-
-/// Wrapper around std::process::Child that kills the process on drop.
-/// Prevents the viewer from becoming an orphan when the TUI exits or panics.
-pub(crate) struct ManagedChild(std::process::Child);
-
-/// Check if a binary exists on PATH (or is an absolute/relative path that resolves).
-fn binary_exists(bin: &str) -> bool {
-    if bin.contains('/') {
-        return std::path::Path::new(bin).is_file();
-    }
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            if std::path::Path::new(dir).join(bin).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-impl Drop for ManagedChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Hyprland host fullscreen preservation
-// ---------------------------------------------------------------------------
-//
-// When the viewer (rv/imv) requests compositor fullscreen, Hyprland demotes
-// whatever else on the workspace was fullscreen — including the terminal
-// hosting mrm. On viewer exit, Hyprland does not auto-restore. We snapshot the
-// active window's fullscreen state before launching the viewer and re-assert
-// it on exit. No-op off Hyprland.
-
-#[derive(Clone)]
-pub(crate) struct HostFullscreen {
-    address: String,
-    internal: i64,
-    client: i64,
-}
-
-fn snapshot_host_fullscreen() -> Option<HostFullscreen> {
-    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let out = std::process::Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let address = v.get("address")?.as_str()?.to_string();
-    let internal = v.get("fullscreen").and_then(|x| x.as_i64()).unwrap_or(0);
-    let client = v
-        .get("fullscreenClient")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(0);
-    if internal == 0 && client == 0 {
-        return None;
-    }
-    Some(HostFullscreen {
-        address,
-        internal,
-        client,
-    })
-}
-
-fn restore_host_fullscreen(h: &HostFullscreen) {
-    let _ = std::process::Command::new("hyprctl")
-        .args(["dispatch", "focuswindow", &format!("address:{}", h.address)])
-        .status();
-    let _ = std::process::Command::new("hyprctl")
-        .args([
-            "dispatch",
-            "fullscreenstate",
-            &h.internal.to_string(),
-            &h.client.to_string(),
-        ])
-        .status();
-}
-
-/// What the image fetcher sends to the reader.
-type ImageMessage = Option<(usize, Option<std::path::PathBuf>)>;
 
 // ---------------------------------------------------------------------------
 // App state
@@ -142,41 +52,8 @@ pub struct App {
     // Status picker
     pub status_sel: usize,
 
-    // Reader
-    pub current_chapter: Option<Chapter>,
-    pub images_loading: bool,
-    pub image_paths: Vec<std::path::PathBuf>,
-    pub image_rx: Option<mpsc::Receiver<ImageMessage>>,
-    pub image_pending: Vec<(usize, Option<std::path::PathBuf>)>,
-    pub next_expected_image: usize,
-    pub viewer_process: Option<ManagedChild>,
-    pub viewer_pid: Option<u32>,
-    pub viewer_socket: Option<String>,
-    pub viewer_loaded_count: usize,
-    pub viewer_drop_warned: bool,
-    /// imv config dir (private tempdir), alive for the viewer session.
-    pub imv_config_dir: Option<TempDir>,
-    /// rv's socket path, delivered by its stdout-draining thread.
-    rv_socket_rx: Option<std::sync::mpsc::Receiver<String>>,
-    /// Queue to the worker that runs imv-msg/rv-msg off the UI task.
-    viewer_send_tx: Option<mpsc::UnboundedSender<Vec<String>>>,
-    /// Failures reported by that worker.
-    viewer_send_err_rx: Option<mpsc::UnboundedReceiver<String>>,
-    pub(crate) host_fullscreen: Option<HostFullscreen>,
-    pub session_dir: Option<TempDir>,
-    pub error_rx: Option<mpsc::Receiver<String>>,
-    /// Cancels the running `fetch_chapter_images` task (drops its downloads).
-    fetch_cancel: Option<tokio_util::sync::CancellationToken>,
-    /// Spawning the viewer failed for this chapter; do not retry every tick.
-    viewer_launch_failed: bool,
-    /// A viewer was successfully launched for the current chapter.
-    viewer_launched: bool,
-    /// The viewer child exited on its own; the Reader screen should close.
-    viewer_exited: bool,
-    /// The fetch task reported completion (all pages resolved).
-    loading_finished: bool,
-    pages_ok: usize,
-    pages_failed: usize,
+    /// The chapter open in the Reader, if any; dropping it closes the viewer.
+    pub reader: Option<ReaderSession>,
 
     pub status_msg: Option<String>,
     /// When `status_msg` was last set; expiry is measured from here.
@@ -234,9 +111,7 @@ pub struct App {
     // Config
     pub keys: crate::config::KeysConfig,
     pub theme: crate::config::ThemeConfig,
-    pub imv_config: crate::config::ImvConfig,
-    pub rv_config: crate::config::RvConfig,
-    pub viewer_kind: crate::config::ViewerKind,
+    pub viewer: ViewerSettings,
 
     // Vim-style gg: true when first g was pressed, waiting for second
     pub pending_g: bool,
@@ -268,31 +143,7 @@ impl App {
             chapter_list: Vec::new(),
             chapter_sel: 0,
             status_sel: 0,
-            current_chapter: None,
-            images_loading: false,
-            image_paths: Vec::new(),
-            image_rx: None,
-            image_pending: Vec::new(),
-            next_expected_image: 0,
-            viewer_process: None,
-            viewer_pid: None,
-            viewer_socket: None,
-            viewer_loaded_count: 0,
-            viewer_drop_warned: false,
-            imv_config_dir: None,
-            rv_socket_rx: None,
-            viewer_send_tx: None,
-            viewer_send_err_rx: None,
-            host_fullscreen: None,
-            session_dir: None,
-            error_rx: None,
-            fetch_cancel: None,
-            viewer_launch_failed: false,
-            viewer_launched: false,
-            viewer_exited: false,
-            loading_finished: false,
-            pages_ok: 0,
-            pages_failed: 0,
+            reader: None,
             status_msg: None,
             status_msg_at: None,
             add_search_query: String::new(),
@@ -325,9 +176,7 @@ impl App {
             grid_cols: 1,
             keys: config.keys.clone(),
             theme: config.theme.clone(),
-            imv_config: config.imv.clone(),
-            rv_config: config.rv.clone(),
-            viewer_kind: config.viewer_kind(),
+            viewer: ViewerSettings::from_config(&config),
             pending_g: false,
             show_help: false,
         })
@@ -392,25 +241,24 @@ impl App {
         match event {
             AppEvent::Key(key) => self.handle_key(key).await?,
             AppEvent::Tick => {
-                self.poll_images();
-                if self.viewer_exited {
-                    self.viewer_exited = false;
-                    if let Screen::Reader {
-                        manhwa_id,
-                        chapter_id,
-                    } = self.screen
-                    {
-                        // Viewer closed on its own: save progress, back to Detail.
-                        self.save_reader_progress_nonfatal(
-                            chapter_id,
-                            manhwa_id,
-                            ReaderExit::ViewerClosed,
-                        )
-                        .await;
-                        self.kill_viewer();
-                        self.open_detail(manhwa_id).await?;
-                    } else {
-                        self.viewer_exited = false;
+                let events = self.reader.as_mut().map(|r| r.tick()).unwrap_or_default();
+                for event in events {
+                    match event {
+                        ReaderEvent::Message(m) => self.set_msg(m),
+                        ReaderEvent::ViewerClosed => {
+                            if let Screen::Reader {
+                                manhwa_id,
+                                chapter_id,
+                            } = self.screen
+                            {
+                                // Viewer closed on its own: save progress, back to Detail.
+                                self.close_reader(manhwa_id, chapter_id, ReaderExit::ViewerClosed)
+                                    .await;
+                                self.open_detail(manhwa_id).await?;
+                            } else {
+                                self.reader = None;
+                            }
+                        }
                     }
                 }
                 // Periodically re-check disk for newly downloaded covers
@@ -550,9 +398,8 @@ impl App {
                 chapter_id,
             } = self.screen
             {
-                self.save_reader_progress_nonfatal(chapter_id, manhwa_id, ReaderExit::Quit)
+                self.close_reader(manhwa_id, chapter_id, ReaderExit::Quit)
                     .await;
-                self.kill_viewer();
             }
             self.should_quit = true;
             return Ok(());
@@ -896,19 +743,16 @@ impl App {
     ) -> Result<()> {
         let k = key.code;
         if k == KeyCode::Esc || k == self.keys.back() {
-            self.save_reader_progress_nonfatal(chapter_id, manhwa_id, ReaderExit::Back)
+            self.close_reader(manhwa_id, chapter_id, ReaderExit::Back)
                 .await;
-            self.kill_viewer();
             self.open_detail(manhwa_id).await?;
         } else if k == self.keys.next_chapter() {
-            self.save_reader_progress_nonfatal(chapter_id, manhwa_id, ReaderExit::NextChapter)
+            self.close_reader(manhwa_id, chapter_id, ReaderExit::NextChapter)
                 .await;
-            self.kill_viewer();
             self.open_next_chapter(manhwa_id, chapter_id).await?;
         } else if k == self.keys.prev_chapter() {
-            self.save_reader_progress_nonfatal(chapter_id, manhwa_id, ReaderExit::PrevChapter)
+            self.close_reader(manhwa_id, chapter_id, ReaderExit::PrevChapter)
                 .await;
-            self.kill_viewer();
             self.open_prev_chapter(manhwa_id, chapter_id).await?;
         }
         Ok(())
@@ -1194,45 +1038,17 @@ impl App {
 
     pub async fn open_reader(&mut self, manhwa_id: i64, chapter_id: i64) -> Result<()> {
         db::start_chapter(&self.pool, chapter_id).await?;
-        self.current_chapter = self
+        self.reader = None; // the old viewer goes before the new download starts
+        self.reader = self
             .chapter_list
             .iter()
             .find(|c| c.id == chapter_id)
-            .cloned();
-        self.reset_reader_state();
-        self.images_loading = true;
+            .cloned()
+            .map(|ch| ReaderSession::open(ch, self.registry.clone(), self.viewer.clone()));
         self.screen = Screen::Reader {
             manhwa_id,
             chapter_id,
         };
-
-        if let Some(ch) = &self.current_chapter {
-            let source = ch.source.clone();
-            let registry = self.registry.clone();
-            let url = ch.url.clone();
-            let (tx, rx) = mpsc::channel::<ImageMessage>(32);
-            let (err_tx, err_rx) = mpsc::channel::<String>(4);
-            self.image_rx = Some(rx);
-            self.error_rx = Some(err_rx);
-
-            // Create a unique session directory for this chapter's images
-            let session_dir = tempfile::Builder::new().prefix("mrm_").tempdir().ok();
-            let session_path = session_dir
-                .as_ref()
-                .map(|d| d.path().to_path_buf())
-                .unwrap_or_else(std::env::temp_dir);
-            self.session_dir = session_dir;
-
-            let cancel = tokio_util::sync::CancellationToken::new();
-            self.fetch_cancel = Some(cancel.clone());
-            tokio::spawn(async move {
-                // Dropping the fetch future on cancel aborts its JoinSet.
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = fetch_chapter_images(&registry, &source, &url, session_path, tx, err_tx) => {}
-                }
-            });
-        }
         Ok(())
     }
 
@@ -1269,385 +1085,26 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Image polling (called on Tick)
+    // Leaving the Reader
     // -----------------------------------------------------------------------
 
-    pub fn poll_images(&mut self) {
-        // If viewer was closed by the user, stop loading
-        if let Some(managed) = &mut self.viewer_process {
-            if let Ok(Some(_)) = managed.0.try_wait() {
-                self.viewer_process = None;
-                self.viewer_pid = None;
-                self.viewer_socket = None;
-                self.rv_socket_rx = None;
-                self.viewer_send_tx = None;
-                self.imv_config_dir = None;
-                self.images_loading = false;
-                self.image_rx = None;
-                self.error_rx = None;
-                self.viewer_exited = true;
-                if let Some(c) = self.fetch_cancel.take() {
-                    c.cancel();
-                }
-                if let Some(h) = self.host_fullscreen.take() {
-                    restore_host_fullscreen(&h);
-                }
-                return;
-            }
-        }
-
-        // Failures from the imv-msg/rv-msg worker.
-        let mut send_errs = Vec::new();
-        if let Some(rx) = &mut self.viewer_send_err_rx {
-            while let Ok(m) = rx.try_recv() {
-                send_errs.push(m);
-            }
-        }
-        if let Some(m) = send_errs.into_iter().next() {
-            if !self.viewer_drop_warned {
-                self.viewer_drop_warned = true;
-                self.set_msg(m);
-            }
-        }
-
-        // Keep ticking after loading ends while pages still wait for the
-        // viewer (e.g. rv's socket path not known yet).
-        if self.viewer_exited {
+    /// Close the Reader session: mark the chapter read if the session says
+    /// `exit` finished it, then drop the session (viewer, downloads, tempdir).
+    /// A DB failure becomes a status message so leaving the Reader never
+    /// depends on the DB.
+    async fn close_reader(&mut self, manhwa_id: i64, chapter_id: i64, exit: ReaderExit) {
+        let Some(session) = self.reader.take() else {
             return;
-        }
-        if !self.images_loading
-            && (self.viewer_launch_failed || self.viewer_loaded_count >= self.image_paths.len())
-        {
-            return;
-        }
-
-        // rv socket path, if the reader thread has produced it. Never blocks.
-        if self.viewer_socket.is_none() {
-            let mut gone = false;
-            if let Some(rx) = &self.rv_socket_rx {
-                match rx.try_recv() {
-                    Ok(path) if !path.is_empty() => {
-                        self.viewer_socket = Some(path);
-                        gone = true;
-                    }
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        gone = true;
-                        if !self.viewer_drop_warned {
-                            self.viewer_drop_warned = true;
-                            self.set_msg("rv gave no socket path; later pages not streamed");
-                        }
-                        // Treat everything as sent so the tick can go idle.
-                        self.viewer_loaded_count = usize::MAX;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            if gone {
-                self.rv_socket_rx = None;
-            }
-        }
-
-        // Drain error channel — route errors to TUI status bar
-        if let Some(err_rx) = &mut self.error_rx {
-            let mut msgs = Vec::new();
-            while let Ok(msg) = err_rx.try_recv() {
-                msgs.push(msg);
-            }
-            for msg in msgs {
-                self.set_msg(msg);
-            }
-        }
-
-        let mut done = false;
-        if let Some(rx) = &mut self.image_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(Some((idx, path))) => {
-                        if path.is_some() {
-                            self.pages_ok += 1;
-                        } else {
-                            self.pages_failed += 1;
-                        }
-                        self.image_pending.push((idx, path));
-                    }
-                    Ok(None) => {
-                        done = true;
-                        break;
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        done = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Sort pending and flush in-order. Failed pages (None) advance
-        // next_expected_image without being pushed, so later pages aren't blocked.
-        self.image_pending.sort_by_key(|(i, _)| *i);
-        while self.image_pending.first().map(|(i, _)| *i) == Some(self.next_expected_image) {
-            let (_, maybe_path) = self.image_pending.remove(0);
-            self.next_expected_image += 1;
-            if let Some(path) = maybe_path {
-                self.image_paths.push(path);
-            }
-        }
-
-        let had_viewer = self.viewer_process.is_some();
-
-        if !had_viewer && !self.image_paths.is_empty() && !self.viewer_launch_failed {
-            self.launch_viewer();
-            if self.viewer_process.is_some() {
-                self.viewer_launched = true;
-            } else {
-                // launch_* already set the one error message; don't retry per tick.
-                self.viewer_launch_failed = true;
-            }
-        } else if had_viewer {
-            // Feed new images to the running viewer, one batch per tick.
-            // rv pages wait (stay queued) until its socket path is known.
-            let ready = match self.viewer_kind {
-                crate::config::ViewerKind::Imv => self.viewer_pid.is_some(),
-                crate::config::ViewerKind::Rv => self.viewer_socket.is_some(),
-            };
-            let total = self.image_paths.len();
-            if ready && self.viewer_loaded_count < total {
-                let batch: Vec<String> = self.image_paths[self.viewer_loaded_count..total]
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                self.viewer_loaded_count = total;
-                self.send_viewer_open(batch);
-            }
-        }
-
-        if done {
-            self.loading_finished = true;
-            self.images_loading = false;
-            self.image_rx = None;
-            self.error_rx = None;
-        }
-    }
-
-    fn launch_viewer(&mut self) {
-        use crate::config::ViewerKind;
-        // Snapshot host window's fullscreen state so we can restore it after
-        // the viewer (which steals fullscreen on Hyprland) exits.
-        self.host_fullscreen = snapshot_host_fullscreen();
-        match self.viewer_kind {
-            ViewerKind::Imv => self.launch_imv(),
-            ViewerKind::Rv => self.launch_rv(),
-        }
-    }
-
-    fn launch_imv(&mut self) {
-        // Write a temporary imv config to a fake XDG_CONFIG_HOME so imv picks
-        // it up instead of the user's global config. The directory is a
-        // private (0700) tempdir held for the viewer session.
-        let cfg_dir = match tempfile::Builder::new().prefix("mrm_imv_").tempdir() {
-            Ok(d) => d,
-            Err(e) => {
-                self.set_msg(format!("imv config dir: {e}"));
-                return;
-            }
         };
-        let imv_dir = cfg_dir.path().join("imv");
-        if let Err(e) = std::fs::create_dir(&imv_dir).and_then(|_| {
-            std::fs::write(imv_dir.join("config"), self.imv_config.to_config_string())
-        }) {
-            self.set_msg(format!("imv config: {e}"));
-            return;
-        }
-
-        let mut args: Vec<String> = Vec::new();
-        for path in &self.image_paths {
-            args.push(path.to_string_lossy().into_owned());
-        }
-        let bin = &self.imv_config.binary;
-        if !binary_exists(bin) {
-            self.set_msg(format!("{bin} not found in PATH"));
-            return;
-        }
-        let log = open_viewer_log("imv.log");
-        let stderr = log
-            .map(std::process::Stdio::from)
-            .unwrap_or_else(std::process::Stdio::null);
-        match std::process::Command::new(bin)
-            .env("XDG_CONFIG_HOME", cfg_dir.path())
-            .args(&args)
-            .stdout(std::process::Stdio::null())
-            .stderr(stderr)
-            .spawn()
-        {
-            Ok(child) => {
-                let pid = child.id();
-                self.imv_config_dir = Some(cfg_dir);
-                self.viewer_pid = Some(pid);
-                self.viewer_loaded_count = self.image_paths.len();
-                self.viewer_process = Some(ManagedChild(child));
-                self.start_send_worker(pid.to_string());
-            }
-            Err(e) => self.set_msg(format!("{bin} error: {e}")),
-        }
-    }
-
-    fn launch_rv(&mut self) {
-        let mut args = self.rv_config.to_args();
-        for path in &self.image_paths {
-            args.push(path.to_string_lossy().into_owned());
-        }
-        let bin = self.rv_config.binary.clone();
-        if !binary_exists(&bin) {
-            self.set_msg(format!("{bin} not found in PATH"));
-            return;
-        }
-        let log = open_viewer_log("rv.log");
-        let stderr = log
-            .map(std::process::Stdio::from)
-            .unwrap_or_else(std::process::Stdio::null);
-        match std::process::Command::new(&bin)
-            .args(&args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-        {
-            Ok(mut child) => {
-                // rv prints the socket path as its first stdout line. A helper
-                // thread sends it over a channel that poll_images checks
-                // without blocking, then keeps draining stdout so later
-                // writes by rv never hit a closed pipe.
-                if let Some(stdout) = child.stdout.take() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || forward_rv_socket(stdout, tx));
-                    self.rv_socket_rx = Some(rx);
-                }
-                let pid = child.id();
-                self.viewer_pid = Some(pid);
-                self.viewer_socket = None;
-                self.viewer_loaded_count = self.image_paths.len();
-                self.viewer_process = Some(ManagedChild(child));
-            }
-            Err(e) => self.set_msg(format!("{bin} error: {e}")),
-        }
-    }
-
-    /// Spawn the worker that runs `imv-msg`/`rv-msg` for this viewer session.
-    /// `target` is imv's pid or rv's socket path. Batches arrive over a
-    /// channel and run sequentially (keeping page order) off the UI task.
-    fn start_send_worker(&mut self, target: String) {
-        use crate::config::ViewerKind;
-        let prog = match self.viewer_kind {
-            ViewerKind::Imv => "imv-msg",
-            ViewerKind::Rv => "rv-msg",
-        };
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<String>>();
-        let (err_tx, err_rx) = mpsc::unbounded_channel::<String>();
-        self.viewer_send_tx = Some(tx);
-        self.viewer_send_err_rx = Some(err_rx);
-        tokio::spawn(async move {
-            while let Some(batch) = rx.recv().await {
-                for path in batch {
-                    let status = tokio::process::Command::new(prog)
-                        .args([target.as_str(), "open", path.as_str()])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .kill_on_drop(true)
-                        .status()
-                        .await;
-                    if !matches!(status, Ok(s) if s.success()) {
-                        let _ = err_tx.send(format!("{prog} failed; later pages may not stream"));
-                    }
-                }
-            }
-        });
-    }
-
-    fn send_viewer_open(&mut self, batch: Vec<String>) {
-        use crate::config::ViewerKind;
-        if self.viewer_send_tx.is_none() {
-            // rv: the worker starts once the socket path is known.
-            if let (ViewerKind::Rv, Some(sock)) = (self.viewer_kind, self.viewer_socket.clone()) {
-                self.start_send_worker(sock);
+        if session.completes_chapter(exit) {
+            if let Err(e) = self.mark_finished(manhwa_id, chapter_id).await {
+                self.set_msg(format!("progress not saved: {e:#}"));
             }
         }
-        if let Some(tx) = &self.viewer_send_tx {
-            let _ = tx.send(batch);
-        }
+        drop(session);
     }
 
-    /// Clear all per-chapter reader state and cancel the page download task.
-    fn reset_reader_state(&mut self) {
-        if let Some(c) = self.fetch_cancel.take() {
-            c.cancel();
-        }
-        self.images_loading = false;
-        self.image_rx = None;
-        self.error_rx = None;
-        self.image_paths = Vec::new();
-        self.image_pending = Vec::new();
-        self.next_expected_image = 0;
-        self.viewer_process = None; // Drop kills viewer
-        self.viewer_pid = None;
-        self.viewer_socket = None;
-        self.rv_socket_rx = None;
-        self.viewer_send_tx = None;
-        self.viewer_send_err_rx = None;
-        self.imv_config_dir = None; // Drop deletes the private config dir
-        self.viewer_loaded_count = 0;
-        self.viewer_drop_warned = false;
-        self.viewer_launch_failed = false;
-        self.viewer_launched = false;
-        self.viewer_exited = false;
-        self.loading_finished = false;
-        self.pages_ok = 0;
-        self.pages_failed = 0;
-    }
-
-    /// Tear down the viewer and the chapter's download state. Call
-    /// `save_reader_progress` first: this clears what it reads.
-    fn kill_viewer(&mut self) {
-        self.reset_reader_state();
-        self.session_dir = None; // Drop + TempDir deletes /tmp/mrm_*/
-        if let Some(h) = self.host_fullscreen.take() {
-            restore_host_fullscreen(&h);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Progress tracking
-    // -----------------------------------------------------------------------
-
-    /// Save progress; a failure becomes a status message so leaving the
-    /// Reader (and the viewer teardown after it) never depends on the DB.
-    async fn save_reader_progress_nonfatal(
-        &mut self,
-        chapter_id: i64,
-        manhwa_id: i64,
-        exit: ReaderExit,
-    ) {
-        if let Err(e) = self.save_reader_progress(chapter_id, manhwa_id, exit).await {
-            self.set_msg(format!("progress not saved: {e:#}"));
-        }
-    }
-
-    /// Mark the chapter read only if the user finished it (`exit`) in a viewer
-    /// that opened, and every page loaded.
-    async fn save_reader_progress(
-        &mut self,
-        chapter_id: i64,
-        manhwa_id: i64,
-        exit: ReaderExit,
-    ) -> Result<()> {
-        if !should_mark_complete(
-            self.viewer_launched && exit.finished(),
-            self.loading_finished,
-            self.pages_ok,
-            self.pages_ok + self.pages_failed,
-        ) {
-            return Ok(());
-        }
+    async fn mark_finished(&mut self, manhwa_id: i64, chapter_id: i64) -> Result<()> {
         if db::mark_read(&self.pool, chapter_id).await?.newly_read {
             self.reload_manhwa().await?;
             self.refresh_detail(manhwa_id).await?;
@@ -1859,239 +1316,6 @@ impl SearchJob {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Image fetching
-// ---------------------------------------------------------------------------
-
-async fn fetch_chapter_images(
-    registry: &Registry,
-    source: &str,
-    chapter_url: &str,
-    session_dir: std::path::PathBuf,
-    tx: mpsc::Sender<ImageMessage>,
-    err_tx: mpsc::Sender<String>,
-) {
-    use tokio::sync::Semaphore;
-    use tokio::task::JoinSet;
-
-    let scraper = match registry.get(source) {
-        Some(s) => s,
-        None => {
-            let _ = err_tx.send(source_unavailable(source)).await;
-            let _ = tx.send(None).await;
-            return;
-        }
-    };
-
-    // Fetch image URLs (with the scraper's built-in retry)
-    let urls = match scraper.get_chapter_image_urls(chapter_url).await {
-        Ok(u) => u,
-        Err(e) => {
-            let _ = err_tx.send(format!("Could not load chapter: {e}")).await;
-            let _ = tx.send(None).await;
-            return;
-        }
-    };
-
-    let total = urls.len();
-    if total == 0 {
-        let _ = err_tx.send("Chapter has no images".into()).await;
-        let _ = tx.send(None).await;
-        return;
-    }
-
-    let client = match crate::scraper::image_client(source) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            let _ = err_tx.send(format!("Could not load chapter: {e}")).await;
-            let _ = tx.send(None).await;
-            return;
-        }
-    };
-    let referer: Arc<str> = Arc::from(chapter_url);
-    let sem = Arc::new(Semaphore::new(4));
-
-    // Each task returns (index, Option<PathBuf>) — None = this index failed.
-    // Reporting the index on failure lets poll_images skip it instead of stalling.
-    let mut set: JoinSet<(usize, Option<std::path::PathBuf>)> = JoinSet::new();
-    let mut task_page: std::collections::HashMap<tokio::task::Id, usize> =
-        std::collections::HashMap::new();
-
-    for (page, url) in urls.into_iter().enumerate() {
-        let client = client.clone();
-        let sem = sem.clone();
-        let session_dir = session_dir.clone();
-        let referer = referer.clone();
-        let handle = set.spawn(async move {
-            let result = async {
-                let _permit = sem.acquire_owned().await.ok()?;
-                let resp = crate::scraper::fetch_image(&client, &url, Some(&referer))
-                    .await
-                    .ok()?;
-                let bytes = resp.bytes().await.ok()?;
-                // Validation, file write and any fallback decode are blocking work.
-                tokio::task::spawn_blocking(move || save_page(&bytes, &session_dir, page))
-                    .await
-                    .ok()?
-            }
-            .await;
-            (page, result)
-        });
-        task_page.insert(handle.id(), page);
-    }
-
-    // Collect results as they complete (streaming, not batch)
-    let mut failures = 0usize;
-    while let Some(joined) = set.join_next_with_id().await {
-        match joined_page_result(joined, &task_page) {
-            (page, Some(path)) => {
-                let _ = tx.send(Some((page, Some(path)))).await;
-            }
-            (page, None) => {
-                failures += 1;
-                // Report failed index so poll_images can advance past it
-                let _ = tx.send(Some((page, None))).await;
-            }
-        }
-    }
-
-    if failures > 0 {
-        let _ = err_tx
-            .send(format!("{failures}/{total} pages failed to load"))
-            .await;
-    }
-
-    let _ = tx.send(None).await;
-}
-
-/// File extension for a downloaded page, from its magic bytes. Only formats
-/// both viewers (imv, rv/SDL2_image) can open are accepted; anything else
-/// (HTML error pages, unknown data) is an error.
-fn page_extension(bytes: &[u8]) -> Result<&'static str> {
-    use image::ImageFormat;
-    match image::guess_format(bytes)? {
-        ImageFormat::Jpeg => Ok("jpg"),
-        ImageFormat::Png => Ok("png"),
-        ImageFormat::WebP => Ok("webp"),
-        ImageFormat::Gif => Ok("gif"),
-        ImageFormat::Avif => Ok("avif"),
-        other => Err(anyhow::anyhow!("unsupported page format {other:?}")),
-    }
-}
-
-/// Write a page to `dir`. Original bytes are kept (no re-encode) when the
-/// viewers can read the format; otherwise fall back to decoding to PNG.
-/// Blocking: call from `spawn_blocking`.
-fn save_page(bytes: &[u8], dir: &std::path::Path, page: usize) -> Option<std::path::PathBuf> {
-    match page_extension(bytes) {
-        Ok(ext) => {
-            let path = dir.join(format!("page_{page}.{ext}"));
-            std::fs::write(&path, bytes).ok()?;
-            Some(path)
-        }
-        Err(_) => {
-            let img = image::load_from_memory(bytes).ok()?;
-            let path = dir.join(format!("page_{page}.png"));
-            img.save(&path).ok()?;
-            Some(path)
-        }
-    }
-}
-
-/// Directory for viewer logs: `$XDG_STATE_HOME/mrm`, else
-/// `~/.local/state/mrm`. Empty or relative XDG values are ignored.
-fn viewer_log_dir(xdg_state: Option<&str>, home: Option<&str>) -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    match xdg_state.filter(|s| s.starts_with('/')) {
-        Some(x) => Some(PathBuf::from(x).join("mrm")),
-        None => home
-            .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".local/state/mrm")),
-    }
-}
-
-/// Create the viewer log (0700 dir, 0600 file) and return it, or None.
-fn open_viewer_log(name: &str) -> Option<std::fs::File> {
-    open_state_log(name, false)
-}
-
-/// Open `name` in the state log directory (0700 dir, 0600 file), truncating
-/// or appending.
-fn open_state_log(name: &str, append: bool) -> Option<std::fs::File> {
-    let dir = viewer_log_dir(
-        std::env::var("XDG_STATE_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    )?;
-    open_log_in(&dir, name, append)
-}
-
-/// Open `dir/name` (creating `dir`), forcing 0700 on the directory and 0600 on
-/// the file. `mode()` only applies on creation, so files left by older builds
-/// are tightened here too.
-fn open_log_in(dir: &std::path::Path, name: &str, append: bool) -> Option<std::fs::File> {
-    use std::fs::Permissions;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .ok()?;
-    let _ = std::fs::set_permissions(dir, Permissions::from_mode(0o700));
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(!append)
-        .append(append)
-        .mode(0o600)
-        .open(dir.join(name))
-        .ok()?;
-    let _ = f.set_permissions(Permissions::from_mode(0o600));
-    Some(f)
-}
-
-/// `panic.log` is rotated to `panic.log.old` once it reaches this size, so a
-/// worker that keeps panicking cannot fill the disk.
-const PANIC_LOG_MAX_BYTES: u64 = 256 * 1024;
-
-/// Append `text` to `panic.log` in the state directory. Best effort: used by
-/// the panic hook for panics off the UI thread, which must not touch the
-/// terminal.
-pub(crate) fn append_panic_log(text: &str) {
-    if let Some(dir) = viewer_log_dir(
-        std::env::var("XDG_STATE_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    ) {
-        append_capped_log(&dir, "panic.log", text, PANIC_LOG_MAX_BYTES);
-    }
-}
-
-/// Append a line to `dir/name`, first moving a file of `max` bytes or more to
-/// `name.old` (replacing the previous one).
-fn append_capped_log(dir: &std::path::Path, name: &str, text: &str, max: u64) {
-    use std::io::Write;
-    let path = dir.join(name);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= max) {
-        let _ = std::fs::rename(&path, dir.join(format!("{name}.old")));
-    }
-    if let Some(mut f) = open_log_in(dir, name, true) {
-        let _ = writeln!(f, "{text}");
-    }
-}
-
-/// Read rv's stdout: send the first line (the socket path) down `tx`, then
-/// drain the rest until EOF so rv never writes to a closed pipe. A first line
-/// that is not valid UTF-8 is converted lossily; a read error ends the thread.
-fn forward_rv_socket<R: std::io::Read>(reader: R, tx: std::sync::mpsc::Sender<String>) {
-    use std::io::BufRead;
-    let mut reader = std::io::BufReader::new(reader);
-    let mut first = Vec::new();
-    if reader.read_until(b'\n', &mut first).is_ok() && !first.is_empty() {
-        let _ = tx.send(String::from_utf8_lossy(&first).trim().to_string());
-    }
-    drop(tx);
-    let _ = std::io::copy(&mut reader, &mut std::io::sink());
-}
-
 /// How long a status-bar message stays visible.
 pub const STATUS_MSG_TTL: Duration = Duration::from_secs(2);
 
@@ -2138,36 +1362,6 @@ mod msg_tests {
     }
 }
 
-/// How the Reader was left. Only closing the viewer or moving on to the next
-/// chapter says the chapter was read; Esc, the previous chapter and quitting
-/// leave it as it was (`r` in Detail marks it by hand).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReaderExit {
-    ViewerClosed,
-    NextChapter,
-    Back,
-    PrevChapter,
-    Quit,
-}
-
-impl ReaderExit {
-    pub fn finished(self) -> bool {
-        matches!(self, ReaderExit::ViewerClosed | ReaderExit::NextChapter)
-    }
-}
-
-/// A chapter counts as read only when the user closed the viewer and every
-/// page loaded: a mistaken open, a skipped chapter or a partly failed
-/// download must not complete it.
-pub fn should_mark_complete(
-    user_closed: bool,
-    loading_done: bool,
-    pages_ok: usize,
-    pages_total: usize,
-) -> bool {
-    user_closed && loading_done && pages_total > 0 && pages_ok == pages_total
-}
-
 #[cfg(test)]
 mod reselect_tests {
     use super::reselect;
@@ -2188,184 +1382,6 @@ mod reselect_tests {
         assert_eq!(reselect(Some(7), &[], 4), 0);
         assert_eq!(reselect(None, &[5, 6, 8], 9), 2);
         assert_eq!(reselect(None, &[5, 6, 8], 1), 1);
-    }
-}
-
-#[cfg(test)]
-mod complete_tests {
-    use super::{should_mark_complete, ReaderExit};
-
-    #[test]
-    fn only_closing_the_viewer_or_moving_on_counts_as_finished() {
-        assert!(ReaderExit::ViewerClosed.finished());
-        assert!(ReaderExit::NextChapter.finished());
-        assert!(
-            !ReaderExit::Back.finished(),
-            "Esc must not mark the chapter read"
-        );
-        assert!(!ReaderExit::PrevChapter.finished());
-        assert!(!ReaderExit::Quit.finished());
-    }
-
-    #[test]
-    fn mistaken_open_then_esc_is_not_complete() {
-        // Viewer never opened / still loading when closed.
-        assert!(!should_mark_complete(false, true, 10, 10));
-        assert!(!should_mark_complete(true, false, 1, 10));
-    }
-
-    #[test]
-    fn partial_failures_are_not_complete() {
-        assert!(!should_mark_complete(true, true, 20, 40));
-    }
-
-    #[test]
-    fn all_loaded_and_closed_is_complete() {
-        assert!(should_mark_complete(true, true, 40, 40));
-    }
-
-    #[test]
-    fn zero_pages_is_not_complete() {
-        assert!(!should_mark_complete(true, true, 0, 0));
-    }
-}
-
-/// Flatten a joined page task into `(page, result)`. A panicked or cancelled
-/// task is reported as a failed page so the received count stays equal to
-/// the real page count.
-fn joined_page_result(
-    joined: Result<(tokio::task::Id, (usize, Option<std::path::PathBuf>)), tokio::task::JoinError>,
-    task_page: &std::collections::HashMap<tokio::task::Id, usize>,
-) -> (usize, Option<std::path::PathBuf>) {
-    match joined {
-        Ok((_, r)) => r,
-        Err(e) => (task_page.get(&e.id()).copied().unwrap_or(usize::MAX), None),
-    }
-}
-
-#[cfg(test)]
-mod join_tests {
-    use super::joined_page_result;
-    use std::collections::HashMap;
-    use tokio::task::JoinSet;
-
-    #[tokio::test]
-    async fn panicked_page_is_reported_as_failed_page() {
-        let mut set: JoinSet<(usize, Option<std::path::PathBuf>)> = JoinSet::new();
-        let mut map = HashMap::new();
-        let h = set.spawn(async { (0usize, Some(std::path::PathBuf::from("a"))) });
-        map.insert(h.id(), 0usize);
-        let h = set.spawn(async { panic!("boom") });
-        map.insert(h.id(), 1usize);
-        let mut got = Vec::new();
-        while let Some(j) = set.join_next_with_id().await {
-            got.push(joined_page_result(j, &map));
-        }
-        got.sort_by_key(|(p, _)| *p);
-        assert_eq!(got.len(), 2);
-        assert!(got[0].1.is_some());
-        assert_eq!(got[1], (1, None));
-    }
-}
-
-#[cfg(test)]
-mod page_ext_tests {
-    use super::{append_capped_log, open_log_in, page_extension, viewer_log_dir};
-    use std::path::PathBuf;
-
-    #[test]
-    fn detects_formats_by_magic_bytes() {
-        assert_eq!(
-            page_extension(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F']).unwrap(),
-            "jpg"
-        );
-        assert_eq!(
-            page_extension(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap(),
-            "png"
-        );
-        assert_eq!(page_extension(b"RIFF\x24\0\0\0WEBPVP8 ").unwrap(), "webp");
-        assert_eq!(page_extension(b"GIF89a\x01\0\x01\0").unwrap(), "gif");
-    }
-
-    #[test]
-    fn unknown_or_html_is_an_error() {
-        assert!(page_extension(b"<html><body>403</body></html>").is_err());
-        assert!(page_extension(b"").is_err());
-    }
-
-    #[test]
-    fn log_dir_prefers_xdg_state_home() {
-        assert_eq!(
-            viewer_log_dir(Some("/x/state"), Some("/home/u")),
-            Some(PathBuf::from("/x/state/mrm")),
-        );
-    }
-
-    #[test]
-    fn log_dir_falls_back_to_home_local_state() {
-        assert_eq!(
-            viewer_log_dir(None, Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/state/mrm")),
-        );
-        // Empty and relative XDG values are ignored per the XDG spec.
-        assert_eq!(
-            viewer_log_dir(Some(""), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/state/mrm")),
-        );
-        assert_eq!(
-            viewer_log_dir(Some("rel/path"), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/state/mrm")),
-        );
-    }
-
-    #[test]
-    fn log_dir_none_without_any_base() {
-        assert_eq!(viewer_log_dir(None, None), None);
-    }
-
-    fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("mrm-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
-    }
-
-    #[test]
-    fn open_log_in_tightens_existing_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch_dir("perms");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let file = dir.join("rv.log");
-        std::fs::write(&file, "old").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        open_log_in(&dir, "rv.log", false).expect("opens");
-
-        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&file), 0o600);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn panic_log_rotates_at_the_cap() {
-        let dir = scratch_dir("cap");
-        append_capped_log(&dir, "panic.log", "first", 10);
-        append_capped_log(&dir, "panic.log", "second", 10); // 6 bytes < 10: appended
-        assert_eq!(
-            std::fs::read_to_string(dir.join("panic.log")).unwrap(),
-            "first\nsecond\n"
-        );
-        append_capped_log(&dir, "panic.log", "third", 10); // 13 bytes >= 10: rotated
-        assert_eq!(
-            std::fs::read_to_string(dir.join("panic.log")).unwrap(),
-            "third\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("panic.log.old")).unwrap(),
-            "first\nsecond\n"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -2486,22 +1502,23 @@ mod task_tests {
         AppEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    /// A chapter open in the Reader with every page loaded.
-    async fn reader_with_loaded_chapter(app: &mut App, url: &str) -> (i64, i64) {
+    /// A chapter open in the Reader with every page loaded and the viewer
+    /// (`sleep page`, see `reader::test_session`) launched.
+    async fn reader_with_loaded_chapter(app: &mut App, url: &str, page: &str) -> (i64, i64) {
         let mid =
             db::insert_manhwa_with_chapters(&app.pool, &crate::db::tests::series(3, url), "asura")
                 .await
                 .unwrap();
-        let cid = db::fetch_chapters(&app.pool, mid).await.unwrap()[0].id;
+        let ch = db::fetch_chapters(&app.pool, mid).await.unwrap().remove(0);
+        let cid = ch.id;
         db::start_chapter(&app.pool, cid).await.unwrap(); // what opening a chapter does
         app.screen = Screen::Reader {
             manhwa_id: mid,
             chapter_id: cid,
         };
-        app.viewer_launched = true;
-        app.loading_finished = true;
-        app.pages_ok = 5;
-        app.pages_failed = 0;
+        app.reader = Some(crate::reader::test_session(ch, &[Some(page)]));
+        app.handle_event(AppEvent::Tick).await.unwrap();
+        assert!(app.reader.as_ref().is_some_and(|r| r.viewer_open()));
         (mid, cid)
     }
 
@@ -2520,9 +1537,10 @@ mod task_tests {
         let Some((mut app, _rx)) = test_app(registry(&[])).await else {
             return;
         };
-        let (mid, cid) = reader_with_loaded_chapter(&mut app, "https://x/esc-reader").await;
+        let (mid, cid) = reader_with_loaded_chapter(&mut app, "https://x/esc-reader", "30").await;
         app.handle_event(key(KeyCode::Esc)).await.unwrap();
         assert_eq!(app.screen, Screen::Detail { manhwa_id: mid });
+        assert!(app.reader.is_none(), "Esc must close the session");
         assert!(
             !completed(&app, mid, cid).await,
             "Esc marked the chapter read"
@@ -2534,9 +1552,21 @@ mod task_tests {
         let Some((mut app, _rx)) = test_app(registry(&[])).await else {
             return;
         };
-        let (mid, cid) = reader_with_loaded_chapter(&mut app, "https://x/close-viewer").await;
-        app.viewer_exited = true;
-        app.handle_event(AppEvent::Tick).await.unwrap();
+        let (mid, cid) = reader_with_loaded_chapter(&mut app, "https://x/close-viewer", "0").await;
+        for _ in 0..500 {
+            if app.screen
+                != (Screen::Reader {
+                    manhwa_id: mid,
+                    chapter_id: cid,
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            app.handle_event(AppEvent::Tick).await.unwrap();
+        }
+        assert_eq!(app.screen, Screen::Detail { manhwa_id: mid });
+        assert!(app.reader.is_none());
         assert!(completed(&app, mid, cid).await);
     }
 
@@ -2715,50 +1745,6 @@ mod task_tests {
             Some(id),
             "cursor must stay on the same series"
         );
-    }
-
-    #[test]
-    fn rv_stdout_first_line_is_the_socket_and_the_rest_is_drained() {
-        struct Counting<'a>(&'a [u8], &'a std::sync::atomic::AtomicUsize);
-        impl std::io::Read for Counting<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = std::io::Read::read(&mut self.0, buf)?;
-                self.1.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
-                Ok(n)
-            }
-        }
-        let total = std::sync::atomic::AtomicUsize::new(0);
-        let data = b"/run/rv.sock\nmore\nlines\n";
-        let (tx, rx) = std::sync::mpsc::channel();
-        forward_rv_socket(Counting(data, &total), tx);
-        assert_eq!(rx.try_recv().unwrap(), "/run/rv.sock");
-        assert_eq!(
-            total.load(std::sync::atomic::Ordering::SeqCst),
-            data.len(),
-            "stdout not drained to EOF"
-        );
-    }
-
-    #[test]
-    fn rv_stdout_invalid_utf8_first_line_does_not_stall_the_drain() {
-        let mut data = b"/run/\xff\xfe.sock\n".to_vec();
-        data.extend_from_slice(b"tail\n");
-        let (tx, rx) = std::sync::mpsc::channel();
-        forward_rv_socket(&data[..], tx);
-        assert_eq!(rx.try_recv().unwrap(), "/run/\u{fffd}\u{fffd}.sock");
-    }
-
-    #[test]
-    fn rv_stdout_persistent_read_error_terminates() {
-        struct Broken;
-        impl std::io::Read for Broken {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("bad"))
-            }
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        forward_rv_socket(Broken, tx); // must return, not spin
-        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
