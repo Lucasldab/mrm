@@ -389,7 +389,7 @@ pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
             pub_status: row.try_get("pub_status")?,
             status: Status::from_str(row.try_get("status")?),
             status_override: row.try_get::<bool, _>("status_override")?,
-            description: row.try_get("description").unwrap_or(None),
+            description: row.try_get("description")?,
             unread,
             total: total.max(0) as u32,
             latest_release: row.try_get("latest_release")?,
@@ -437,7 +437,7 @@ pub async fn fetch_manhwa(pool: &PgPool, manhwa_id: i64) -> Result<Manhwa> {
         pub_status: row.try_get("pub_status")?,
         status: Status::from_str(row.try_get("status")?),
         status_override: row.try_get::<bool, _>("status_override")?,
-        description: row.try_get("description").unwrap_or(None),
+        description: row.try_get("description")?,
         unread,
         total: total.max(0) as u32,
         latest_release: row.try_get("latest_release")?,
@@ -478,7 +478,6 @@ pub async fn insert_manhwa_with_chapters(
 ) -> Result<i64> {
     let mut tx = pool.begin().await?;
 
-    // Check for duplicate source_url
     let holder: Option<String> = sqlx::query_scalar(
         "SELECT m.title FROM manhwa m WHERE m.source_url = $1
          UNION ALL
@@ -600,12 +599,12 @@ pub async fn fetch_chapters(pool: &PgPool, manhwa_id: i64) -> Result<Vec<Chapter
                 id: row.try_get("id")?,
                 manhwa_id: row.try_get("manhwa_id")?,
                 number: row.try_get("number")?,
-                title: row.try_get("title").unwrap_or(None),
+                title: row.try_get("title")?,
                 url: row.try_get("url")?,
-                released_at: row.try_get("released_at").unwrap_or(None),
+                released_at: row.try_get("released_at")?,
                 source: row.try_get("source")?,
-                scroll_pct: row.try_get("scroll_pct").unwrap_or(0.0),
-                completed: row.try_get::<bool, _>("completed").unwrap_or(false),
+                scroll_pct: row.try_get("scroll_pct")?,
+                completed: row.try_get("completed")?,
             })
         })
         .collect();
@@ -1029,13 +1028,11 @@ async fn mark_read_through_conn(
 async fn update_scroll_conn(conn: &mut PgConnection, chapter_id: i64, pct: f64) -> Result<bool> {
     let pct = pct.clamp(0.0, 1.0);
 
-    // Check if it was already completed before this update
     let was_completed: bool =
-        sqlx::query("SELECT completed_at IS NOT NULL FROM progress WHERE chapter_id = $1")
+        sqlx::query_scalar("SELECT completed_at IS NOT NULL FROM progress WHERE chapter_id = $1")
             .bind(chapter_id)
             .fetch_optional(&mut *conn)
             .await?
-            .map(|r| r.try_get::<bool, _>(0).unwrap_or(false))
             .unwrap_or(false);
 
     sqlx::query(
@@ -1343,11 +1340,12 @@ pub async fn delete_discovery(pool: &PgPool, id: i64) -> Result<()> {
 
 /// Read a value from the discovery_meta key/value table.
 pub async fn get_discovery_meta(pool: &PgPool, key: &str) -> Result<Option<String>> {
-    let row = sqlx::query("SELECT value FROM discovery_meta WHERE key = $1")
-        .bind(key)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.and_then(|r| r.try_get("value").ok()))
+    Ok(
+        sqlx::query_scalar("SELECT value FROM discovery_meta WHERE key = $1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 /// Write a value to the discovery_meta key/value table.
@@ -1852,7 +1850,7 @@ pub(crate) mod tests {
         assert_eq!(pending, 0);
     }
 
-    // --- M7: an empty scraped title never blanks the stored one ---
+    // --- an empty scraped title never blanks the stored one ---
 
     #[tokio::test]
     async fn metadata_refresh_with_empty_title_keeps_the_old_one() {
@@ -1872,7 +1870,7 @@ pub(crate) mod tests {
         assert_eq!(fetch_manhwa(&pool, id).await.unwrap().title, "Renamed");
     }
 
-    // --- L12: redirects persisted; Asura discoveries compare by slug ---
+    // --- redirects persisted; Asura discoveries compare by slug ---
 
     const ASURA_OLD: &str = "https://asurascans.com/comics/solo-leveling-1a2b3c4d";
     const ASURA_NEW: &str = "https://asurascans.com/comics/solo-leveling-9f8e7d6c";
@@ -1981,7 +1979,7 @@ pub(crate) mod tests {
         .unwrap());
     }
 
-    // --- M9: per-series poll health ---
+    // --- per-series poll health ---
 
     #[tokio::test]
     async fn poll_failure_is_recorded_and_cleared_by_the_next_success() {

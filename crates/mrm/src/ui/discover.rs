@@ -16,7 +16,6 @@ const IMG_HEIGHT: u16 = 12;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let theme_accent = app.theme.accent();
     let theme_bar_fg = app.theme.bar_fg();
     let theme_bar_bg = app.theme.bar_bg();
     let theme_text_bold = app.theme.text_bold();
@@ -68,9 +67,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Paragraph::new(hint).style(Style::default().fg(theme_bar_fg).bg(theme_bar_bg)),
         rows[3],
     );
-
-    // Keep accent used so optimiser doesn't drop the lookup.
-    let _ = theme_accent;
 }
 
 fn draw_grid(f: &mut Frame, app: &mut App, area: Rect) {

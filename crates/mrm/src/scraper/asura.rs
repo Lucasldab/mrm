@@ -74,7 +74,7 @@ static CHAPTER_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(/comics/[^/]+)/chapter/(\d+(?:\.\d+)?)").unwrap());
 static CHAPTER_NUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/chapter/([\d]+(?:\.[\d]+)?)").unwrap());
-// Any host: the CDN has been renamed before (L13).
+// Any host: the CDN has been renamed before.
 static IMAGE_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"https://[^"\s<>]+/chapters/[^"\s<>]+\.(?:webp|jpe?g|png|avif)"#).unwrap()
 });
@@ -155,7 +155,7 @@ async fn fetch(client: &rquest::Client, url: &str) -> Result<(String, String)> {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-function helpers (parsing — ported 1:1 from asura.py)
+// Pure-function helpers (parsing)
 // ---------------------------------------------------------------------------
 
 /// Return the `/comics/{slug}` path component of a series URL, without any
@@ -239,8 +239,7 @@ fn parse_locked_chapters(raw_html: &str, path: &str) -> HashSet<u64> {
             if ts > now {
                 if let Some(num_str) = cap.name("num") {
                     if let Ok(n) = num_str.as_str().parse::<f64>() {
-                        // Use bit-repr to make f64 hashable (matches python's
-                        // chapter-number identity scheme elsewhere in mrm).
+                        // Bit repr makes f64 hashable, as elsewhere in mrm.
                         locked.insert(n.to_bits());
                     }
                 }
@@ -405,7 +404,7 @@ fn parse_series(source_url: &str, final_url: &str, body: &str) -> Result<SeriesD
         title,
         cover_url,
         // Post-redirect: AsuraScans rotates the -hash8 suffix and moves hosts;
-        // the poll path stores this so the old redirect chain can die (L12).
+        // the poll path stores this so the old redirect chain can die.
         source_url: final_url.to_string(),
         pub_status: status,
         description: None,
@@ -456,13 +455,10 @@ fn parse_latest_chapters(body: &str) -> Vec<DiscoveryEntry> {
             Some(c) => c,
             None => continue,
         };
-        let path = cap
-            .get(1)
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default();
-        let num: f64 = match cap.get(2).map(|m| m.as_str().parse()) {
-            Some(Ok(n)) => n,
-            _ => continue,
+        let path = cap[1].to_string();
+        let num: f64 = match cap[2].parse() {
+            Ok(n) => n,
+            Err(_) => continue,
         };
         let entry = latest.entry(path).or_insert(-1.0);
         if num > *entry {
@@ -629,7 +625,7 @@ mod tests {
         );
     }
 
-    // --- M8: lazy-loaded covers ---
+    // --- lazy-loaded covers ---
 
     #[test]
     fn search_cover_uses_lazy_src() {
@@ -660,7 +656,7 @@ mod tests {
         );
     }
 
-    // --- M7: unparsable pages are errors, status is scoped ---
+    // --- unparsable pages are errors, status is scoped ---
 
     const OLD: &str = "https://asurascans.com/comics/solo-leveling-1a2b3c4d";
     const NEW: &str = "https://asurascans.com/comics/solo-leveling-9f8e7d6c";
@@ -705,7 +701,7 @@ mod tests {
         assert_eq!(s.pub_status, "completed");
     }
 
-    // --- L12: redirects are persisted, slugs compare without the hash ---
+    // --- redirects are persisted, slugs compare without the hash ---
 
     #[test]
     fn series_reports_the_post_redirect_url() {
@@ -727,7 +723,7 @@ mod tests {
         );
     }
 
-    // --- L13: image URLs on any CDN host, empty is an error ---
+    // --- image URLs on any CDN host, empty is an error ---
 
     #[test]
     fn chapter_images_match_any_cdn_host() {
