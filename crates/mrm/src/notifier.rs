@@ -186,6 +186,4 @@ mod tests {
         assert!(can_push(&notif(Some(ntfy_cfg(true)))));
         assert!(!can_push(&notif(Some(ntfy_cfg(false)))));
     }
-
-    // Note: D-Bus and HTTP cannot be integration-tested in unit test context.
 }

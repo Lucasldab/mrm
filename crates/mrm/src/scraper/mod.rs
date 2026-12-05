@@ -1,9 +1,4 @@
 //! Scraper trait and shared types for all source implementations.
-//!
-//! Build order:
-//!   scraper/mod.rs (this file — trait + types + retry)
-//!   → scraper/mangadex.rs   (Plan 02)
-//!   → scraper/mangack.rs    (Phase 3)
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -491,19 +486,19 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Submodule declarations (populated in later plans/phases)
+// Submodule declarations
 // ---------------------------------------------------------------------------
 
-pub mod mangadex; // Plan 02
+pub mod mangadex;
 pub use mangadex::MangaDexScraper;
 
-pub mod mangack; // Phase 3 Plan 01
+pub mod mangack;
 pub use mangack::MangackScraper;
 
 pub mod asura;
 pub use asura::AsuraScraper;
 
-pub mod coordinator; // Phase 5 Plan 02
+pub mod coordinator;
 pub use coordinator::{coordinator_task, stop_coordinator, ScraperEvent};
 
 // ---------------------------------------------------------------------------
@@ -591,7 +586,7 @@ mod tests {
         );
     }
 
-    // --- M9: retry classification ---
+    // --- retry classification ---
 
     fn status(code: u16, retry_after: Option<&str>) -> anyhow::Error {
         anyhow::Error::new(HttpStatus::new(code, retry_after)).context("GET https://x failed")

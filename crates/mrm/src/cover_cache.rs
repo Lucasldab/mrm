@@ -187,12 +187,10 @@ async fn preload_covers_inner(
                 },
                 Err(_) => return,
             };
-            // Validate image data before saving (T-quick-01 mitigation)
             let img = match image::load_from_memory(&bytes) {
                 Ok(i) => i,
                 Err(_) => return,
             };
-            // Max image size check (T-quick-02 mitigation)
             if img.width() > 4000 || img.height() > 4000 {
                 return;
             }

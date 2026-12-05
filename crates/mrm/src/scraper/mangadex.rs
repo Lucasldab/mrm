@@ -396,7 +396,7 @@ impl MangaDexScraper {
             if pages > MAX_PAGES {
                 break;
             }
-            // Polite delay before each paginated request (250ms as per Python _DELAY)
+            // Polite delay before each paginated request.
             sleep(DELAY).await;
 
             let url = format!("{BASE}/manga/{manga_id}/feed");
@@ -420,7 +420,7 @@ impl MangaDexScraper {
                     .await
                     .with_context(|| format!("MangaDex GET {url} failed"))?;
                 // Without this a 429/5xx/400 body (no `data`) ended the loop
-                // and returned a partial chapter list as success (M6).
+                // and returned a partial chapter list as success.
                 let r = r
                     .check_status()
                     .with_context(|| format!("MangaDex GET {url} HTTP error"))?;
@@ -469,7 +469,7 @@ mod tests {
         })
     }
 
-    // --- M5: external / zero-page chapters ---
+    // --- external / zero-page chapters ---
 
     #[test]
     fn feed_skips_external_and_empty_chapters() {

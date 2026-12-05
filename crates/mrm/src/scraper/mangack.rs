@@ -999,7 +999,7 @@ mod tests {
         .is_none());
     }
 
-    // --- H5: non-ASCII hrefs must not panic on byte slicing ---
+    // --- non-ASCII hrefs must not panic on byte slicing ---
 
     #[test]
     fn non_ascii_chapter_href_does_not_panic_or_match() {
@@ -1017,7 +1017,7 @@ mod tests {
         );
     }
 
-    // --- M8: lazy-loaded images, reader container scoping ---
+    // --- lazy-loaded images, reader container scoping ---
 
     #[test]
     fn reader_images_use_lazy_attrs_and_stay_in_the_reading_container() {
