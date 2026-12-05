@@ -645,12 +645,10 @@ async fn set_read(
         .await?
         .ok_or_else(|| ApiError::not_found("chapter not found"))?;
     if body.read {
-        db::start_chapter(&st.pool, id).await?;
-        db::update_scroll(&st.pool, id, 1.0).await?;
+        db::mark_read(&st.pool, id).await?;
     } else {
-        db::mark_chapter_unread(&st.pool, id).await?;
+        db::mark_unread(&st.pool, id).await?;
     }
-    db::recompute_status(&st.pool, manhwa_id).await?;
     let series = Series::from(&fetch_series(&st, manhwa_id).await?);
     Ok(Json(ReadOut {
         chapter_id: id,
@@ -674,8 +672,7 @@ async fn set_read_through(
     let (manhwa_id, number) = db::chapter_position(&st.pool, id)
         .await?
         .ok_or_else(|| ApiError::not_found("chapter not found"))?;
-    let marked = db::mark_read_through(&st.pool, manhwa_id, number).await?;
-    db::recompute_status(&st.pool, manhwa_id).await?;
+    let (marked, _) = db::read_through(&st.pool, manhwa_id, number).await?;
     let series = Series::from(&fetch_series(&st, manhwa_id).await?);
     Ok(Json(ReadThroughOut {
         chapter_id: id,

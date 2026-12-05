@@ -168,11 +168,10 @@ async fn add_one(
         .get_series(&hit.source_url)
         .await?;
     let id = db::insert_manhwa_with_chapters(pool, &series, &hit.source).await?;
-    let read = match read_through {
-        Some(n) => db::mark_read_through(pool, id, n).await?,
-        None => 0,
+    let (read, status) = match read_through {
+        Some(n) => db::read_through(pool, id, n).await?,
+        None => (0, db::recompute_status(pool, id).await?),
     };
-    let status = db::recompute_status(pool, id).await?;
     Ok(format!(
         "{} chapters, {read} marked read, {}",
         series.chapters.len(),

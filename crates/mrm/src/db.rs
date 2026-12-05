@@ -555,12 +555,16 @@ pub async fn delete_manhwa(pool: &PgPool, manhwa_id: i64) -> Result<()> {
 }
 
 /// Clear the status override for a manhwa, re-enabling auto-computation.
-pub async fn clear_status_override(pool: &PgPool, manhwa_id: i64) -> Result<()> {
+/// Returns the recomputed status.
+pub async fn clear_status_override(pool: &PgPool, manhwa_id: i64) -> Result<Status> {
+    let mut tx = pool.begin().await?;
     sqlx::query("UPDATE manhwa SET status_override = FALSE, updated_at = now() WHERE id = $1")
         .bind(manhwa_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    let status = recompute_status_conn(&mut tx, manhwa_id).await?;
+    tx.commit().await?;
+    Ok(status)
 }
 
 // ---------------------------------------------------------------------------
@@ -893,7 +897,7 @@ pub struct Claimed {
 // Progress queries
 // ---------------------------------------------------------------------------
 
-pub async fn start_chapter(pool: &PgPool, chapter_id: i64) -> Result<()> {
+async fn start_chapter_conn(conn: &mut PgConnection, chapter_id: i64) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO progress (chapter_id, started_at, scrolled_pct)
@@ -902,7 +906,7 @@ pub async fn start_chapter(pool: &PgPool, chapter_id: i64) -> Result<()> {
         "#,
     )
     .bind(chapter_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())
@@ -930,9 +934,78 @@ pub async fn mark_all_chapters_read(pool: &PgPool, manhwa_id: i64) -> Result<()>
     Ok(())
 }
 
-/// Mark every chapter numbered `<= through` read (bulk import of reading
-/// history). Returns how many chapters became read.
-pub async fn mark_read_through(pool: &PgPool, manhwa_id: i64, through: f64) -> Result<u64> {
+/// Mark every chapter numbered `<= through` read and recompute the series'
+/// status. Returns how many chapters became read, and the new status.
+pub async fn read_through(pool: &PgPool, manhwa_id: i64, through: f64) -> Result<(u64, Status)> {
+    let mut tx = pool.begin().await?;
+    let done = mark_read_through_conn(&mut tx, manhwa_id, through).await?;
+    let status = recompute_status_conn(&mut tx, manhwa_id).await?;
+    tx.commit().await?;
+    Ok((done, status))
+}
+
+/// A chapter marked read: whether this call completed it, and the series'
+/// recomputed status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarkedRead {
+    pub newly_read: bool,
+    pub status: Status,
+}
+
+/// Mark a chapter read (starting it if needed) and recompute its series'
+/// status, in one transaction. `RowNotFound` when the chapter is gone.
+pub async fn mark_read(pool: &PgPool, chapter_id: i64) -> Result<MarkedRead> {
+    let mut tx = pool.begin().await?;
+    let manhwa_id = chapter_series(&mut tx, chapter_id).await?;
+    start_chapter_conn(&mut tx, chapter_id).await?;
+    let newly_read = update_scroll_conn(&mut tx, chapter_id, 1.0).await?;
+    let status = recompute_status_conn(&mut tx, manhwa_id).await?;
+    tx.commit().await?;
+    Ok(MarkedRead { newly_read, status })
+}
+
+/// Undo a chapter's completion and recompute its series' status, in one
+/// transaction. `RowNotFound` when the chapter is gone.
+pub async fn mark_unread(pool: &PgPool, chapter_id: i64) -> Result<Status> {
+    let mut tx = pool.begin().await?;
+    let manhwa_id = chapter_series(&mut tx, chapter_id).await?;
+    mark_chapter_unread_conn(&mut tx, chapter_id).await?;
+    let status = recompute_status_conn(&mut tx, manhwa_id).await?;
+    tx.commit().await?;
+    Ok(status)
+}
+
+/// Start a chapter (a progress row at 0%); a no-op when already started.
+pub async fn start_chapter(pool: &PgPool, chapter_id: i64) -> Result<()> {
+    start_chapter_conn(&mut *pool.acquire().await?, chapter_id).await
+}
+
+#[cfg(test)]
+async fn update_scroll(pool: &PgPool, chapter_id: i64, pct: f64) -> Result<bool> {
+    update_scroll_conn(&mut *pool.acquire().await?, chapter_id, pct).await
+}
+
+#[cfg(test)]
+async fn mark_read_through(pool: &PgPool, manhwa_id: i64, through: f64) -> Result<u64> {
+    mark_read_through_conn(&mut *pool.acquire().await?, manhwa_id, through).await
+}
+
+async fn chapter_series(conn: &mut PgConnection, chapter_id: i64) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT manhwa_id FROM chapter WHERE id = $1")
+            .bind(chapter_id)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// Mark every chapter numbered `<= through` read. Returns how many chapters
+/// became read.
+async fn mark_read_through_conn(
+    conn: &mut PgConnection,
+    manhwa_id: i64,
+    through: f64,
+) -> Result<u64> {
     let done = sqlx::query(
         r#"
         INSERT INTO progress (chapter_id, started_at, scrolled_pct, completed_at)
@@ -947,20 +1020,20 @@ pub async fn mark_read_through(pool: &PgPool, manhwa_id: i64, through: f64) -> R
     )
     .bind(manhwa_id)
     .bind(through)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected())
 }
 
 /// Update scroll progress. Returns true if this call newly completed the chapter.
-pub async fn update_scroll(pool: &PgPool, chapter_id: i64, pct: f64) -> Result<bool> {
+async fn update_scroll_conn(conn: &mut PgConnection, chapter_id: i64, pct: f64) -> Result<bool> {
     let pct = pct.clamp(0.0, 1.0);
 
     // Check if it was already completed before this update
     let was_completed: bool =
         sqlx::query("SELECT completed_at IS NOT NULL FROM progress WHERE chapter_id = $1")
             .bind(chapter_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?
             .map(|r| r.try_get::<bool, _>(0).unwrap_or(false))
             .unwrap_or(false);
@@ -975,7 +1048,7 @@ pub async fn update_scroll(pool: &PgPool, chapter_id: i64, pct: f64) -> Result<b
     )
     .bind(pct)
     .bind(chapter_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     // Newly completed = pct hit 1.0 AND wasn't completed before
@@ -984,12 +1057,12 @@ pub async fn update_scroll(pool: &PgPool, chapter_id: i64, pct: f64) -> Result<b
 
 /// Undo a chapter's completion (the Detail screen's mark-unread); the
 /// progress row itself stays.
-pub async fn mark_chapter_unread(pool: &PgPool, chapter_id: i64) -> Result<()> {
+async fn mark_chapter_unread_conn(conn: &mut PgConnection, chapter_id: i64) -> Result<()> {
     sqlx::query(
         "UPDATE progress SET completed_at = NULL, scrolled_pct = 0.0 WHERE chapter_id = $1",
     )
     .bind(chapter_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
@@ -2062,6 +2135,32 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (mc, asura)
+    }
+
+    #[tokio::test]
+    async fn progress_writes_return_the_recomputed_status() {
+        let pool = pool_or_skip!();
+        let id = insert_manhwa_with_chapters(&pool, &series(2, "https://x/prog"), "mangadex")
+            .await
+            .unwrap();
+        let chapters = fetch_chapters(&pool, id).await.unwrap();
+        let first = mark_read(&pool, chapters[0].id).await.unwrap();
+        assert!(first.newly_read);
+        assert_eq!(first.status, fetch_manhwa(&pool, id).await.unwrap().status);
+        assert!(!mark_read(&pool, chapters[0].id).await.unwrap().newly_read);
+        let (n, all) = read_through(&pool, id, 2.0).await.unwrap();
+        assert_eq!(
+            (n, &all),
+            (1, &fetch_manhwa(&pool, id).await.unwrap().status)
+        );
+        let after = mark_unread(&pool, chapters[1].id).await.unwrap();
+        assert_ne!(after, all, "unreading the last chapter changes the status");
+        assert_eq!(after, fetch_manhwa(&pool, id).await.unwrap().status);
+        let gone = mark_read(&pool, -1).await.unwrap_err();
+        assert!(matches!(
+            gone.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::RowNotFound)
+        ));
     }
 
     async fn alias_target(pool: &PgPool, manhwa_id: i64) -> PollTarget {

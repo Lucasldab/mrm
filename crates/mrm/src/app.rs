@@ -752,17 +752,14 @@ impl App {
         } else if k == self.keys.mark_unread() {
             if let Some(ch) = self.chapter_list.get(self.chapter_sel) {
                 let chapter_id = ch.id;
-                db::mark_chapter_unread(&self.pool, chapter_id).await?;
-                db::recompute_status(&self.pool, manhwa_id).await?;
+                db::mark_unread(&self.pool, chapter_id).await?;
                 self.refresh_detail(manhwa_id).await?;
                 self.set_msg("Marked as unread");
             }
         } else if k == self.keys.mark_read() {
             if let Some(ch) = self.chapter_list.get(self.chapter_sel) {
                 let chapter_id = ch.id;
-                db::start_chapter(&self.pool, chapter_id).await?;
-                db::update_scroll(&self.pool, chapter_id, 1.0).await?;
-                db::recompute_status(&self.pool, manhwa_id).await?;
+                db::mark_read(&self.pool, chapter_id).await?;
                 self.refresh_detail(manhwa_id).await?;
                 self.reload_manhwa().await?;
                 self.set_msg("Marked as read");
@@ -771,7 +768,6 @@ impl App {
             if let Some(manhwa) = &self.current_manhwa {
                 if manhwa.status_override {
                     db::clear_status_override(&self.pool, manhwa_id).await?;
-                    db::recompute_status(&self.pool, manhwa_id).await?;
                     self.refresh_detail(manhwa_id).await?;
                     self.reload_manhwa().await?;
                     self.set_msg("Status override cleared — auto-tracking resumed");
@@ -1652,9 +1648,7 @@ impl App {
         ) {
             return Ok(());
         }
-        let just_completed = db::update_scroll(&self.pool, chapter_id, 1.0).await?;
-        if just_completed {
-            db::recompute_status(&self.pool, manhwa_id).await?;
+        if db::mark_read(&self.pool, chapter_id).await?.newly_read {
             self.reload_manhwa().await?;
             self.refresh_detail(manhwa_id).await?;
         }
