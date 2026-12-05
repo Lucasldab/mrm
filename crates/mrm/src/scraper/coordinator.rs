@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::db;
 use crate::notifier;
+use crate::poll::{self, Polled};
 use crate::scraper::{Registry, Scraper};
 
 // ---------------------------------------------------------------------------
@@ -289,41 +290,29 @@ async fn poll_source(
             continue;
         }
 
-        // Fetch latest series data (scraper has built-in retry). Shutdown
-        // wins over a slow source.
-        let fetched = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {
-                log!("mrm: poll interrupted by shutdown");
-                return out;
-            }
-            r = scraper.get_series(&manhwa.source_url) => r,
-        };
-        let series = match fetched {
-            Ok(s) => s,
+        // The scraper retries on its own; shutdown wins over a slow source.
+        let polled = match poll::poll_target(pool, scraper, manhwa, shutdown).await {
+            Ok(p) => p,
             Err(e) => {
-                log!("mrm: failed to fetch '{}': {e:#}", manhwa.title);
-                streaks.failed(&manhwa.source);
-                let msg = format!("{e:#}");
-                match db::record_target_failure(pool, manhwa, &msg).await {
-                    // Reload the TUI only when the ⚠ appears or its text
-                    // changes, not on every poll of a series that stays down.
-                    Ok(()) => {
-                        out.health_changed |= manhwa.failing_since.is_none()
-                            || manhwa.last_error.as_deref() != Some(msg.as_str())
-                    }
-                    Err(db_err) => log!(
-                        "mrm: could not record failure for '{}': {db_err}",
-                        manhwa.title
-                    ),
-                }
+                log!("mrm: poll write error for '{}': {e:#}", manhwa.title);
                 continue;
             }
         };
-        streaks.succeeded(&manhwa.source);
-
-        let new_count = match db::apply_target_result(pool, manhwa, &series).await {
-            Ok((n, note)) => {
+        out.health_changed |= polled.health_changed(manhwa);
+        let new_count = match polled {
+            Polled::Cancelled => {
+                log!("mrm: poll interrupted by shutdown");
+                return out;
+            }
+            Polled::Failed(e) => {
+                log!("mrm: failed to fetch '{}': {e}", manhwa.title);
+                streaks.failed(&manhwa.source);
+                continue;
+            }
+            Polled::Stored {
+                new_chapters, note, ..
+            } => {
+                streaks.succeeded(&manhwa.source);
                 if let Some(note) = &note {
                     log!(
                         "mrm: '{}' [{}] chapter conflict: {note}",
@@ -331,15 +320,9 @@ async fn poll_source(
                         manhwa.source
                     );
                 }
-                out.health_changed |= note != manhwa.chapter_conflict;
-                n
-            }
-            Err(e) => {
-                log!("mrm: poll write error for '{}': {e}", manhwa.title);
-                continue;
+                new_chapters
             }
         };
-        out.health_changed |= manhwa.failing_since.is_some();
         if new_count > 0 {
             log!(
                 "mrm: '{}' +{} new chapter(s) from {}",
@@ -724,7 +707,7 @@ mod tests {
         db::set_discovery_meta(&pool, DISCOVERY_META_KEY, &Utc::now().to_rfc3339())
             .await
             .unwrap();
-        let list = db::fetch_all_manhwa(&pool).await.unwrap();
+        let list = db::fetch_poll_targets(&pool).await.unwrap();
 
         let meet = Arc::new(tokio::sync::Barrier::new(2));
         let a = RecordingScraper::new("a", meet.clone());
@@ -773,7 +756,7 @@ mod tests {
             Ok(ScraperEvent::NewChapters { titles }) => assert_eq!(titles, want),
             other => panic!("no reload event: {other:?}"),
         }
-        let failing: Vec<_> = db::fetch_all_manhwa(&pool)
+        let failing: Vec<_> = db::fetch_poll_targets(&pool)
             .await
             .unwrap()
             .into_iter()

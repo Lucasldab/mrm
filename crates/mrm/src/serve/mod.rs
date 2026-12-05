@@ -34,6 +34,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sqlx::PgPool;
 
 use crate::db;
+use crate::poll::{self, RefreshError};
 use crate::scraper::{search_registry, source_unavailable, Registry, SearchResult};
 use crate::types::{Chapter, Manhwa, Status};
 
@@ -573,42 +574,17 @@ async fn delete_series(State(st): St, ApiPath(id): ApiPath<i64>) -> ApiResult<St
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// One poll of the series, like the TUI's `R` on the Detail screen: new
-/// chapters through the poll write path (never claimed), then metadata.
+/// One poll of the series, like the TUI's `R` on the Detail screen.
 async fn refresh(State(st): St, ApiPath(id): ApiPath<i64>) -> ApiResult<Json<SeriesDetail>> {
-    let m = fetch_series(&st, id).await?;
-    let scraper = st
-        .registry
-        .get(m.source.as_str())
-        .ok_or_else(|| ApiError::upstream(source_unavailable(&m.source)))?;
-    let series = match scraper.get_series(&m.source_url).await {
-        Ok(s) => s,
-        Err(e) => {
-            let e = format!("{e:#}");
-            db::record_poll_failure(&st.pool, id, &e).await?;
-            return Err(ApiError::upstream(e));
+    match poll::refresh(&st.pool, &st.registry, id).await {
+        Ok(_) => {}
+        Err(RefreshError::Gone) => return Err(ApiError::not_found("not found")),
+        Err(RefreshError::SourceUnavailable(e) | RefreshError::Fetch(e)) => {
+            return Err(ApiError::upstream(e))
         }
-    };
-    // Fresh pub_status: a daemon poll may have changed it meanwhile.
-    let old = fetch_series(&st, id).await?;
-    db::apply_poll_result(&st.pool, id, &series, &old.pub_status).await?;
-    db::update_manhwa_metadata(&st.pool, id, &series).await?;
-    st.covers.remove(&[id]).await;
-    // Linked sources too, best effort: their failures land on their own ⚠.
-    for t in db::fetch_poll_targets(&st.pool).await? {
-        let (Some(alias_id), true) = (t.alias_id, t.manhwa_id == id) else {
-            continue;
-        };
-        let Some(scraper) = st.registry.get(t.source.as_str()) else {
-            continue;
-        };
-        match scraper.get_series(&t.source_url).await {
-            Ok(s) => {
-                db::apply_alias_poll_result(&st.pool, alias_id, &s).await?;
-            }
-            Err(e) => db::record_alias_failure(&st.pool, alias_id, &format!("{e:#}")).await?,
-        }
+        Err(RefreshError::Db(e)) => return Err(e.into()),
     }
+    st.covers.remove(&[id]).await;
     Ok(Json(detail(&st, id).await?))
 }
 

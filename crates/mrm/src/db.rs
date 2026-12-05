@@ -40,7 +40,6 @@ pub struct PollTarget {
     pub title: String,
     pub source: String,
     pub source_url: String,
-    pub pub_status: String,
     pub last_error: Option<String>,
     pub failing_since: Option<String>,
     pub chapter_conflict: Option<String>,
@@ -49,24 +48,35 @@ pub struct PollTarget {
 /// Every series' own source, then its linked ones, newest-updated series
 /// first (the order `fetch_all_manhwa` lists them in).
 pub async fn fetch_poll_targets(pool: &PgPool) -> Result<Vec<PollTarget>> {
+    poll_targets(pool, None).await
+}
+
+/// One series' own source, then its linked ones. Empty when the series is gone.
+pub async fn fetch_series_poll_targets(pool: &PgPool, manhwa_id: i64) -> Result<Vec<PollTarget>> {
+    poll_targets(pool, Some(manhwa_id)).await
+}
+
+async fn poll_targets(pool: &PgPool, manhwa_id: Option<i64>) -> Result<Vec<PollTarget>> {
     let rows = sqlx::query(
         r#"
         SELECT * FROM (
             SELECT m.id AS manhwa_id, NULL::bigint AS alias_id, m.title, m.source,
-                   m.source_url, m.pub_status, m.last_error,
+                   m.source_url, m.last_error,
                    m.failing_since::text AS failing_since, m.chapter_conflict,
                    m.updated_at
             FROM manhwa m
             UNION ALL
             SELECT a.manhwa_id, a.id, m.title, a.source,
-                   a.source_url, m.pub_status, a.last_error,
+                   a.source_url, a.last_error,
                    a.failing_since::text, a.chapter_conflict,
                    m.updated_at
             FROM manhwa_alias a JOIN manhwa m ON m.id = a.manhwa_id
         ) t
+        WHERE $1::bigint IS NULL OR manhwa_id = $1
         ORDER BY updated_at DESC, manhwa_id, alias_id NULLS FIRST
         "#,
     )
+    .bind(manhwa_id)
     .fetch_all(pool)
     .await?;
     rows.into_iter()
@@ -77,7 +87,6 @@ pub async fn fetch_poll_targets(pool: &PgPool) -> Result<Vec<PollTarget>> {
                 title: r.try_get("title")?,
                 source: r.try_get("source")?,
                 source_url: r.try_get("source_url")?,
-                pub_status: r.try_get("pub_status")?,
                 last_error: r.try_get("last_error")?,
                 failing_since: r.try_get("failing_since")?,
                 chapter_conflict: r.try_get("chapter_conflict")?,
@@ -90,7 +99,7 @@ pub async fn fetch_poll_targets(pool: &PgPool) -> Result<Vec<PollTarget>> {
 /// source already holds are left alone), its conflict note, a followed
 /// redirect and its health. pub_status and metadata stay the series' own.
 /// Returns (newly inserted chapters, conflict note).
-pub async fn apply_alias_poll_result(
+async fn apply_alias_poll_result(
     pool: &PgPool,
     alias_id: i64,
     series: &crate::scraper::SeriesData,
@@ -131,7 +140,7 @@ pub async fn apply_alias_poll_result(
 }
 
 /// A linked source's poll failed: `record_poll_failure` for an alias row.
-pub async fn record_alias_failure(pool: &PgPool, alias_id: i64, err: &str) -> Result<()> {
+async fn record_alias_failure(pool: &PgPool, alias_id: i64, err: &str) -> Result<()> {
     let err: String = err.chars().take(MAX_POLL_ERROR_CHARS).collect();
     sqlx::query(
         "UPDATE manhwa_alias SET last_error = $1, failing_since = COALESCE(failing_since, now()) WHERE id = $2",
@@ -150,7 +159,7 @@ pub async fn apply_target_result(
     series: &crate::scraper::SeriesData,
 ) -> Result<(usize, Option<String>)> {
     match target.alias_id {
-        None => apply_poll_result_noted(pool, target.manhwa_id, series, &target.pub_status).await,
+        None => apply_poll_result_noted(pool, target.manhwa_id, series).await,
         Some(alias_id) => apply_alias_poll_result(pool, alias_id, series).await,
     }
 }
@@ -347,7 +356,6 @@ pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
             m.title,
             m.cover_url,
             m.source,
-            m.source_url,
             m.pub_status,
             m.status,
             m.status_override,
@@ -378,7 +386,6 @@ pub async fn fetch_all_manhwa(pool: &PgPool) -> Result<Vec<Manhwa>> {
             title: row.try_get("title")?,
             cover_url: row.try_get("cover_url")?,
             source: row.try_get("source")?,
-            source_url: row.try_get("source_url")?,
             pub_status: row.try_get("pub_status")?,
             status: Status::from_str(row.try_get("status")?),
             status_override: row.try_get::<bool, _>("status_override")?,
@@ -400,7 +407,7 @@ pub async fn fetch_manhwa(pool: &PgPool, manhwa_id: i64) -> Result<Manhwa> {
     let row = sqlx::query(&format!(
         r#"
         SELECT
-            m.id, m.title, m.cover_url, m.source, m.source_url,
+            m.id, m.title, m.cover_url, m.source,
             m.pub_status, m.status, m.status_override, m.description,
             {MANHWA_HEALTH_SQL}
             COUNT(c.id)           AS total_chapters,
@@ -427,7 +434,6 @@ pub async fn fetch_manhwa(pool: &PgPool, manhwa_id: i64) -> Result<Manhwa> {
         title: row.try_get("title")?,
         cover_url: row.try_get("cover_url")?,
         source: row.try_get("source")?,
-        source_url: row.try_get("source_url")?,
         pub_status: row.try_get("pub_status")?,
         status: Status::from_str(row.try_get("status")?),
         status_override: row.try_get::<bool, _>("status_override")?,
@@ -759,13 +765,19 @@ fn last_per_number(chapters: &[crate::scraper::ChapterData]) -> Vec<&crate::scra
 /// resolved in favour of the stored chapter), pub_status, the conflict note
 /// and the status recompute (only when something it depends on changed). A
 /// crash mid-way leaves nothing half-written (SCAN.md risks 1 and 3).
-pub async fn apply_poll_result_noted(
+/// `RowNotFound` when the series is gone.
+async fn apply_poll_result_noted(
     pool: &PgPool,
     manhwa_id: i64,
     series: &crate::scraper::SeriesData,
-    old_pub_status: &str,
 ) -> Result<(usize, Option<String>)> {
     let mut tx = pool.begin().await?;
+    // Compared under the row lock, so a concurrent poll's change is seen.
+    let old_pub_status: String =
+        sqlx::query_scalar("SELECT pub_status FROM manhwa WHERE id = $1 FOR UPDATE")
+            .bind(manhwa_id)
+            .fetch_one(&mut *tx)
+            .await?;
     let stored = stored_urls_conn(&mut tx, manhwa_id, None).await?;
     let (chapters, note) = crate::scraper::resolve_collisions(series.chapters.clone(), &stored);
     let inserted = upsert_chapters_conn(&mut tx, manhwa_id, &chapters, false, None).await?;
@@ -804,17 +816,13 @@ pub async fn apply_poll_result_noted(
 }
 
 /// `apply_poll_result_noted` without the note.
-pub async fn apply_poll_result(
+#[cfg(test)]
+async fn apply_poll_result(
     pool: &PgPool,
     manhwa_id: i64,
     series: &crate::scraper::SeriesData,
-    old_pub_status: &str,
 ) -> Result<usize> {
-    Ok(
-        apply_poll_result_noted(pool, manhwa_id, series, old_pub_status)
-            .await?
-            .0,
-    )
+    Ok(apply_poll_result_noted(pool, manhwa_id, series).await?.0)
 }
 
 /// Longest stored poll error, in characters.
@@ -822,7 +830,7 @@ const MAX_POLL_ERROR_CHARS: usize = 300;
 
 /// A poll of this series failed: keep the error (truncated) and the start
 /// of the failure streak, so Detail/Library can show "failing since".
-pub async fn record_poll_failure(pool: &PgPool, manhwa_id: i64, err: &str) -> Result<()> {
+async fn record_poll_failure(pool: &PgPool, manhwa_id: i64, err: &str) -> Result<()> {
     let err: String = err.chars().take(MAX_POLL_ERROR_CHARS).collect();
     sqlx::query(
         "UPDATE manhwa SET last_error = $1, failing_since = COALESCE(failing_since, now()) WHERE id = $2",
@@ -1431,9 +1439,7 @@ pub(crate) mod tests {
         assert_eq!(recompute_status(&pool, id).await.unwrap(), Status::UpToDate);
         let mut done = series(6, "https://x/b");
         done.pub_status = "completed".into();
-        apply_poll_result(&pool, id, &done, "ongoing")
-            .await
-            .unwrap();
+        apply_poll_result(&pool, id, &done).await.unwrap();
         assert_eq!(
             recompute_status(&pool, id).await.unwrap(),
             Status::Completed
@@ -1576,16 +1582,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         s.chapters.push(ch(4.0, "https://x/p"));
-        assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            1
-        );
-        assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            0
-        );
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 1);
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 0);
         s.pub_status = "completed".into();
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
+        apply_poll_result(&pool, id, &s).await.unwrap();
         assert_eq!(
             fetch_manhwa(&pool, id).await.unwrap().pub_status,
             "completed"
@@ -1615,20 +1615,14 @@ pub(crate) mod tests {
         assert!(before.iter().all(|r| r.2), "added chapters start announced");
 
         // Same data again: nothing inserted, no row rewritten.
-        assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            0
-        );
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 0);
         assert_eq!(chapter_rows(&pool, id).await, before);
 
         // One changed title, two new chapters: only those three rows move.
         s.chapters[1].title = Some("Renamed".into());
         s.chapters.push(ch(5.0, "https://x/batch"));
         s.chapters.push(ch(6.0, "https://x/batch"));
-        assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            2
-        );
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 2);
         let after = chapter_rows(&pool, id).await;
         assert_eq!(after.len(), 6);
         assert_eq!(after[0], before[0]);
@@ -1642,10 +1636,7 @@ pub(crate) mod tests {
 
         // A cleared title is a change too (NULL-safe comparison).
         s.chapters[1].title = None;
-        assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            0
-        );
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 0);
         let chs = fetch_chapters(&pool, id).await.unwrap();
         assert_eq!(chs[1].title, None);
         let claimed = claim_unnotified(&pool).await.unwrap();
@@ -1666,18 +1657,10 @@ pub(crate) mod tests {
         let chs = fetch_chapters(&pool, id).await.unwrap();
         assert_eq!(chs.len(), 1);
         assert_eq!(chs[0].url, "https://x/zero/neg", "last one wins");
-        assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            0
-        );
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 0);
         let mut empty = series(0, "https://x/zero");
         empty.chapters.clear();
-        assert_eq!(
-            apply_poll_result(&pool, id, &empty, "ongoing")
-                .await
-                .unwrap(),
-            0
-        );
+        assert_eq!(apply_poll_result(&pool, id, &empty).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1693,7 +1676,7 @@ pub(crate) mod tests {
         );
         s.chapters.push(ch(4.0, "https://x/q"));
         s.chapters.push(ch(4.5, "https://x/q"));
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
+        apply_poll_result(&pool, id, &s).await.unwrap();
         assert_eq!(
             claim_unnotified(&pool).await.unwrap(),
             vec![Claimed {
@@ -1715,7 +1698,7 @@ pub(crate) mod tests {
         for n in 2..=21 {
             s.chapters.push(ch(n as f64, "https://x/r"));
         }
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
+        apply_poll_result(&pool, id, &s).await.unwrap();
         let (a, b) = tokio::join!(claim_unnotified(&pool), claim_unnotified(&pool));
         let total: i64 = a
             .unwrap()
@@ -1735,7 +1718,7 @@ pub(crate) mod tests {
             .unwrap();
         s.chapters.push(ch(2.0, "https://x/lk"));
         s.chapters.push(ch(3.0, "https://x/lk"));
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
+        apply_poll_result(&pool, id, &s).await.unwrap();
         // A concurrent poll transaction holds a lock on one unnotified chapter.
         let mut tx = pool.begin().await.unwrap();
         let locked: i64 = sqlx::query_scalar(
@@ -1778,7 +1761,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         s.chapters.push(ch(2.0, "https://x/s"));
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
+        apply_poll_result(&pool, id, &s).await.unwrap();
         let c2 = fetch_chapters(&pool, id)
             .await
             .unwrap()
@@ -1829,8 +1812,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
         s.source_url = ASURA_NEW.into();
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
-        assert_eq!(fetch_manhwa(&pool, id).await.unwrap().source_url, ASURA_NEW);
+        apply_poll_result(&pool, id, &s).await.unwrap();
+        assert_eq!(
+            fetch_series_poll_targets(&pool, id).await.unwrap()[0].source_url,
+            ASURA_NEW
+        );
     }
 
     #[tokio::test]
@@ -1845,11 +1831,11 @@ pub(crate) mod tests {
             .unwrap();
         s.source_url = ASURA_NEW.into();
         s.chapters = vec![ch(2.0, ASURA_OLD)];
+        assert_eq!(apply_poll_result(&pool, id, &s).await.unwrap(), 1);
         assert_eq!(
-            apply_poll_result(&pool, id, &s, "ongoing").await.unwrap(),
-            1
+            fetch_series_poll_targets(&pool, id).await.unwrap()[0].source_url,
+            ASURA_OLD
         );
-        assert_eq!(fetch_manhwa(&pool, id).await.unwrap().source_url, ASURA_OLD);
     }
 
     #[tokio::test]
@@ -1955,7 +1941,7 @@ pub(crate) mod tests {
             .unwrap()
             .starts_with("2026-01-02"));
 
-        apply_poll_result(&pool, id, &s, "ongoing").await.unwrap();
+        apply_poll_result(&pool, id, &s).await.unwrap();
         let m = fetch_manhwa(&pool, id).await.unwrap();
         assert_eq!((m.last_error, m.failing_since), (None, None));
         let ok: bool =
@@ -1985,9 +1971,7 @@ pub(crate) mod tests {
         // Season 2 chapter 1 appears, listed first (newest first).
         let mut s = series(2, url);
         s.chapters.insert(0, ch(1.0, &format!("{url}/s2")));
-        let (inserted, note) = apply_poll_result_noted(&pool, id, &s, "ongoing")
-            .await
-            .unwrap();
+        let (inserted, note) = apply_poll_result_noted(&pool, id, &s).await.unwrap();
         assert_eq!(inserted, 0);
         assert!(note
             .as_deref()
@@ -2010,9 +1994,7 @@ pub(crate) mod tests {
             .is_some());
 
         // A clean poll clears the note.
-        apply_poll_result(&pool, id, &series(2, url), "ongoing")
-            .await
-            .unwrap();
+        apply_poll_result(&pool, id, &series(2, url)).await.unwrap();
         assert_eq!(
             fetch_manhwa(&pool, id).await.unwrap().chapter_conflict,
             None
@@ -2027,9 +2009,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         let moved = series(1, "https://a/comics/s-bbbbbbbb");
-        let (_, note) = apply_poll_result_noted(&pool, id, &moved, "ongoing")
-            .await
-            .unwrap();
+        let (_, note) = apply_poll_result_noted(&pool, id, &moved).await.unwrap();
         assert_eq!(note, None);
         let c = &fetch_chapters(&pool, id).await.unwrap()[0];
         assert!(
@@ -2216,9 +2196,7 @@ pub(crate) mod tests {
         assert_eq!(m.last_error.as_deref(), Some("[asura] HTTP 503"));
         assert!(m.failing_since.is_some());
         // The series' own poll succeeding doesn't clear the linked source's ⚠.
-        apply_poll_result(&pool, mc, &series(1, MC), "ongoing")
-            .await
-            .unwrap();
+        apply_poll_result(&pool, mc, &series(1, MC)).await.unwrap();
         assert!(fetch_manhwa(&pool, mc)
             .await
             .unwrap()

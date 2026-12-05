@@ -6,6 +6,7 @@ mod import;
 mod notifier;
 #[cfg(feature = "ntfy")]
 mod ntfy;
+mod poll;
 mod scraper;
 mod serve;
 mod types;
@@ -295,6 +296,7 @@ async fn run_once(pool: sqlx::PgPool, config: config::Config) -> Result<()> {
     eprintln!("mrm: checking {} series sources", manhwa_list.len());
 
     let mut streaks = scraper::coordinator::SourceStreaks::default();
+    let never = CancellationToken::new();
     for manhwa in &manhwa_list {
         let label = match manhwa.alias_id {
             None => manhwa.title.clone(),
@@ -312,25 +314,19 @@ async fn run_once(pool: sqlx::PgPool, config: config::Config) -> Result<()> {
             continue;
         }
 
-        let series = match scraper.get_series(&manhwa.source_url).await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("  ✗ {label}: {e:#}");
+        let new_count = match poll::poll_target(&pool, scraper.as_ref(), manhwa, &never).await {
+            Ok(poll::Polled::Stored { new_chapters, .. }) => {
+                streaks.succeeded(&manhwa.source);
+                new_chapters
+            }
+            Ok(poll::Polled::Failed(e)) => {
+                eprintln!("  ✗ {label}: {e}");
                 streaks.failed(&manhwa.source);
-                if let Err(db_err) =
-                    db::record_target_failure(&pool, manhwa, &format!("{e:#}")).await
-                {
-                    eprintln!("    (could not record the failure: {db_err})");
-                }
                 continue;
             }
-        };
-        streaks.succeeded(&manhwa.source);
-
-        let new_count = match db::apply_target_result(&pool, manhwa, &series).await {
-            Ok((n, _)) => n,
+            Ok(poll::Polled::Cancelled) => unreachable!("the token is never cancelled"),
             Err(e) => {
-                eprintln!("  ✗ {label}: {e}");
+                eprintln!("  ✗ {label}: {e:#}");
                 continue;
             }
         };

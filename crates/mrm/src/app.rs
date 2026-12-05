@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::cover_cache::CoverCache;
 use crate::db;
+use crate::poll::{RefreshError, Refreshed};
 use crate::scraper::{search_registry, source_unavailable, Registry, SearchResult, SeriesData};
 use crate::types::{AppEvent, Chapter, Discovery, Manhwa, Screen, SortMode, Status};
 
@@ -796,67 +797,53 @@ impl App {
             self.set_msg("Refresh already running");
             return;
         }
-        let (source, source_url) = match self.current_manhwa.as_ref() {
-            Some(m) => (m.source.clone(), m.source_url.clone()),
-            None => return,
-        };
-        if !self.registry.contains_key(source.as_str()) {
-            self.set_msg(source_unavailable(&source));
+        if self.current_manhwa.is_none() {
             return;
         }
         self.refreshing = Some(manhwa_id);
-        self.spawn_series_fetch(source, source_url, move |result| AppEvent::RefreshDone {
-            manhwa_id,
-            result,
+        let (pool, registry, tx) = (
+            self.pool.clone(),
+            self.registry.clone(),
+            self.app_tx.clone(),
+        );
+        tokio::spawn(async move {
+            let result = crate::poll::refresh(&pool, &registry, manhwa_id).await;
+            let _ = tx.send(AppEvent::RefreshDone { manhwa_id, result });
         });
     }
 
-    /// Persist a refresh: new chapters through the poll write path (quiet,
-    /// never claims), then title/cover/pub_status/description.
+    /// Show a finished refresh (`poll::refresh` already stored it).
     async fn on_refresh_done(
         &mut self,
         manhwa_id: i64,
-        result: std::result::Result<SeriesData, String>,
+        result: std::result::Result<Refreshed, RefreshError>,
     ) -> Result<()> {
         if self.refreshing == Some(manhwa_id) {
             self.refreshing = None;
         }
-        let series = match result {
-            Ok(s) => s,
-            Err(e) => {
-                // A failed refresh is a failed poll for the health marker. The
-                // failure message wins over any error refreshing the views.
-                if db::record_poll_failure(&self.pool, manhwa_id, &e)
-                    .await
-                    .is_ok()
-                {
-                    if self.screen == (Screen::Detail { manhwa_id }) {
-                        let _ = self.refresh_detail(manhwa_id).await;
-                    }
-                    let _ = self.reload_manhwa().await;
-                }
-                self.set_msg(format!("Refresh failed: {e}"));
-                return Ok(());
-            }
-        };
-        // Fresh pub_status from the DB: a poll may have changed it meanwhile,
-        // and the series may have been deleted.
-        let old_pub_status = match db::fetch_manhwa(&self.pool, manhwa_id).await {
-            Ok(m) => m.pub_status,
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<sqlx::Error>(),
-                    Some(sqlx::Error::RowNotFound)
-                ) =>
-            {
+        let refreshed = match result {
+            Ok(r) => r,
+            Err(RefreshError::Gone) => {
                 self.set_msg("Refresh skipped: series no longer in library");
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(RefreshError::SourceUnavailable(e)) => {
+                self.set_msg(e);
+                return Ok(());
+            }
+            Err(RefreshError::Fetch(e)) => {
+                // The ⚠ marker changed; the failure message wins over any
+                // error refreshing the views.
+                if self.screen == (Screen::Detail { manhwa_id }) {
+                    let _ = self.refresh_detail(manhwa_id).await;
+                }
+                let _ = self.reload_manhwa().await;
+                self.set_msg(format!("Refresh failed: {e}"));
+                return Ok(());
+            }
+            Err(RefreshError::Db(e)) => return Err(e),
         };
-        let new_chapters =
-            db::apply_poll_result(&self.pool, manhwa_id, &series, &old_pub_status).await?;
-        db::update_manhwa_metadata(&self.pool, manhwa_id, &series).await?;
+        let new_chapters = refreshed.new_chapters;
         if self.screen == (Screen::Detail { manhwa_id }) {
             self.refresh_detail(manhwa_id).await?;
         }
@@ -870,7 +857,7 @@ impl App {
         self.cover_cache.invalidate(manhwa_id);
         tokio::spawn(crate::cover_cache::refetch_covers(
             self.cover_cache.cache_dir().clone(),
-            vec![(manhwa_id, series.cover_url.clone())],
+            vec![(manhwa_id, refreshed.cover_url)],
         ));
 
         self.set_msg(match new_chapters {
@@ -2671,9 +2658,11 @@ mod task_tests {
             .await
             .unwrap();
         crate::db::delete_manhwa(&app.pool, id).await.unwrap();
+        let result = crate::poll::refresh(&app.pool, &app.registry, id).await;
+        assert!(matches!(result, Err(RefreshError::Gone)), "{result:?}");
         app.handle_event(AppEvent::RefreshDone {
             manhwa_id: id,
-            result: Ok(s),
+            result,
         })
         .await
         .unwrap();
@@ -2693,10 +2682,12 @@ mod task_tests {
             .await
             .unwrap();
         app.pool.close().await;
+        let result = crate::poll::refresh(&app.pool, &app.registry, id).await;
+        assert!(matches!(result, Err(RefreshError::Db(_))), "{result:?}");
         let r = app
             .handle_event(AppEvent::RefreshDone {
                 manhwa_id: id,
-                result: Ok(s),
+                result,
             })
             .await;
         assert!(r.is_err(), "a database failure must propagate");

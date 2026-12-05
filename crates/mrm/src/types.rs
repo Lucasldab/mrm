@@ -127,7 +127,6 @@ pub struct Manhwa {
     pub title: String,
     pub cover_url: Option<String>,
     pub source: String,
-    pub source_url: String,
     pub pub_status: String, // "ongoing" | "hiatus" | "completed"
     pub status: Status,
     pub status_override: bool,
@@ -254,10 +253,10 @@ pub enum AppEvent {
         source: String,
         result: Result<crate::scraper::SeriesData, String>,
     },
-    /// The series fetch for a Detail-screen refresh (`R`) finished.
+    /// A Detail-screen refresh (`R`) finished; its writes are done.
     RefreshDone {
         manhwa_id: i64,
-        result: Result<crate::scraper::SeriesData, String>,
+        result: Result<crate::poll::Refreshed, crate::poll::RefreshError>,
     },
     /// The series fetch for "add from Discover" finished.
     DiscoveryAddDone {

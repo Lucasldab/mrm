@@ -349,7 +349,8 @@ async fn library_shape_and_order() {
     let Some(h) = with_db(&[]).await else { return };
     let a = h.add(3, "https://x/a").await;
     let b = h.add(2, "https://x/b").await;
-    db::record_poll_failure(&h.pool, a, "HTTP 503")
+    let own = db::fetch_series_poll_targets(&h.pool, a).await.unwrap();
+    db::record_target_failure(&h.pool, &own[0], "HTTP 503")
         .await
         .unwrap();
     // Touch b last so it sorts first (updated_at desc, like the TUI).
