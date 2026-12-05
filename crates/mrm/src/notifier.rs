@@ -8,6 +8,8 @@
 //! then "…and N more". Errors are swallowed so a broken backend never
 //! crashes the coordinator.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use notify_rust::Notification;
 
 use crate::config::NotificationsConfig;
@@ -30,6 +32,10 @@ pub fn send_grouped(titles: &[String]) {
         return;
     }
 
+    if NO_DESKTOP.load(Ordering::Relaxed) {
+        return;
+    }
+
     let (summary, body) = build_summary_body(titles);
 
     let result = Notification::new()
@@ -39,8 +45,27 @@ pub fn send_grouped(titles: &[String]) {
         .show();
 
     if let Err(e) = result {
-        eprintln!("mrm: notification error: {e}");
+        let msg = e.to_string();
+        if no_notification_server(&msg) {
+            NO_DESKTOP.store(true, Ordering::Relaxed);
+            eprintln!(
+                "mrm: no desktop notification server here; desktop notifications off until restart"
+            );
+        } else {
+            eprintln!("mrm: notification error: {msg}");
+        }
     }
+}
+
+/// Set once a desktop notification found no notification server on the
+/// session bus (a headless host such as the daemon box, which pushes through
+/// ntfy instead). Asking again every poll would only log the same error.
+static NO_DESKTOP: AtomicBool = AtomicBool::new(false);
+
+/// Whether a notify-rust error means nothing on the bus serves notifications,
+/// as opposed to a passing failure of one that does.
+fn no_notification_server(err: &str) -> bool {
+    err.contains("org.freedesktop.DBus.Error.ServiceUnknown")
 }
 
 /// Send the same grouped notification to ntfy.sh / a self-hosted ntfy server.
@@ -106,6 +131,16 @@ pub(crate) fn build_summary_body(titles: &[String]) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_missing_server_turns_desktop_notifications_off() {
+        assert!(no_notification_server(
+            "org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.Notifications was not provided by any .service files"
+        ));
+        assert!(!no_notification_server(
+            "org.freedesktop.DBus.Error.NoReply: Did not receive a reply"
+        ));
+    }
+
     use super::*;
 
     #[test]
